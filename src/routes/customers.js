@@ -1,5 +1,6 @@
 import { Router } from 'express';
 import { Customer } from '../models/Customer.js';
+import { DeletedCustomer } from '../models/DeletedCustomer.js';
 import { CustomerService } from '../models/CustomerService.js';
 import { GstFiling } from '../models/GstFiling.js';
 import { Service } from '../models/Service.js';
@@ -349,12 +350,21 @@ router.delete(
     const customer = await Customer.findById(req.params.id);
     if (!customer) throw new HttpError(404, 'Customer not found');
     if (await Sale.exists({ customer: customer._id })) throw new HttpError(400, 'This customer has sales — delete those first');
-    await customer.deleteOne();
+    await DeletedCustomer.updateOne({ _id: customer._id }, {
+      $setOnInsert: {
+        businessName: customer.businessName,
+        addedBy: customer.addedBy,
+        createdAt: customer.createdAt,
+        deletedBy: req.user._id,
+        deletedAt: new Date(),
+      },
+    }, { upsert: true, runValidators: true });
     await Promise.all([
       CustomerService.deleteMany({ customer: customer._id }),
       ScheduleItem.deleteMany({ customer: customer._id }),
       Task.deleteMany({ client: customer._id }),
     ]);
+    await customer.deleteOne();
     res.json({ message: 'Customer deleted' });
   })
 );
@@ -394,7 +404,7 @@ router.post(
       if (!hasPermission(req, 'schedule', 'manage') && String(options.assignedTo) !== String(req.user._id)) {
         throw new HttpError(403, 'You can only schedule this service for yourself');
       }
-      schedule = await validateSchedule(options);
+      schedule = await validateSchedule(options, req.user);
     }
 
     // Optional sale created with the assignment: fees, sold by, B2B partner, referral person, incentive.

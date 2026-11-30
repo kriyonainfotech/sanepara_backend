@@ -443,12 +443,18 @@ router.post(
   canCollect,
   asyncHandler(async (req, res) => {
     const b = req.body;
-    if (!mongoose.isValidObjectId(b.customer)) throw new HttpError(400, 'Select a customer');
+    const acrossCustomers = b.acrossCustomers === true;
+    if (!acrossCustomers && !mongoose.isValidObjectId(b.customer)) throw new HttpError(400, 'Select a customer');
+    if (acrossCustomers && (!b.bank || !Array.isArray(b.allocations) || !b.allocations.length ||
+      b.allocations.some((a) => !mongoose.isValidObjectId(a?.sale)))) {
+      throw new HttpError(400, 'Select a bank / cash account and valid sales for this receipt');
+    }
     const money = (n) => Math.round((Number(n) || 0) * 100) / 100;
     const date = isDayKey(b.date) ? b.date : todayKey();
     if (date > todayKey()) throw new HttpError(400, 'Payment date cannot be in the future');
-    const open = await Sale.find({ customer: b.customer, balance: { $gt: 0 } }).sort({ saleDate: 1, createdAt: 1 });
-    if (!open.length) throw new HttpError(400, 'Nothing is pending for this customer');
+    const scope = acrossCustomers ? { _id: { $in: b.allocations.map((a) => a.sale) } } : { customer: b.customer };
+    const open = await Sale.find({ ...scope, balance: { $gt: 0 } }).sort({ saleDate: 1, createdAt: 1 });
+    if (!open.length) throw new HttpError(400, 'No pending sales are available for this receipt');
 
     let parts;
     if (Array.isArray(b.allocations)) {
@@ -458,7 +464,7 @@ router.post(
         if (amount < 0 || discount < 0) throw new HttpError(400, 'Amounts cannot be negative');
         if (amount + discount <= 0) continue;
         const sale = open.find((s) => String(s._id) === String(a.sale));
-        if (!sale) throw new HttpError(400, 'A selected sale is not pending for this customer');
+        if (!sale) throw new HttpError(400, 'A selected sale is no longer available for this receipt');
         if (parts.some((p) => p.sale === sale)) throw new HttpError(400, `Sale ${sale.saleNo} is selected twice`);
         if (amount + discount > sale.balance + 0.001) throw new HttpError(400, `Only ₹${sale.balance} is pending on ${sale.saleNo}`);
         parts.push({ sale, amount, discount });
@@ -482,12 +488,16 @@ router.post(
     const receipt = await nextNumber('receipt', 'R');
     const mode = MODES.includes(b.mode) ? b.mode : 'Cash';
     const bank = total > 0 ? await pickBank(b.bank) : undefined;
-    for (const p of parts) {
-      await SalePayment.create({
-        sale: p.sale._id, customer: b.customer, amount: p.amount, discount: p.discount, date, mode,
+    try {
+      await SalePayment.insertMany(parts.map((p) => ({
+        sale: p.sale._id, customer: p.sale.customer, amount: p.amount, discount: p.discount, date, mode,
         bank: p.amount > 0 ? bank : undefined, reference: b.reference, note: b.note, receivedBy: req.user._id, receipt,
-      });
-      await recalcSale(p.sale);
+      })));
+      for (const p of parts) await recalcSale(String(p.sale._id));
+    } catch (error) {
+      const removed = await SalePayment.deleteMany({ receipt });
+      if (removed.deletedCount) for (const p of parts) await recalcSale(String(p.sale._id));
+      throw error;
     }
     res.status(201).json({ receipt, message: `₹${total} received (${receipt}) for ${parts.length} sale${parts.length === 1 ? '' : 's'}` });
   })

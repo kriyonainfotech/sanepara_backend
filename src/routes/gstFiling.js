@@ -3,9 +3,12 @@ import mongoose from 'mongoose';
 import { GstFiling } from '../models/GstFiling.js';
 import { Customer } from '../models/Customer.js';
 import { CustomerService } from '../models/CustomerService.js';
+import { Sale } from '../models/Sale.js';
+import { nextNumber } from '../models/Counter.js';
+import { buildSale, invoiceGroupFor, recalcSale } from '../services/sales.js';
 import { getSetting, setSetting } from '../models/Setting.js';
 import { createGstWork } from '../jobs/gstWork.js';
-import { protect, can } from '../middleware/auth.js';
+import { protect, can, hasPermission } from '../middleware/auth.js';
 import { asyncHandler, HttpError } from '../utils/asyncHandler.js';
 import { addDaysKey, isDayKey, todayKey } from '../utils/dates.js';
 import { isQuarterly, periodEnd, periodLabel, prevMonthOf } from '../utils/periods.js';
@@ -20,6 +23,19 @@ const router = Router();
 router.use(protect);
 
 const RETURN_TYPES = ['Monthly', 'Quarterly (QRMP)', 'Composition'];
+const gstBillKey = (filingId, period) => `${filingId}:${period}`;
+const billingSettings = (req, filing) => {
+  const { monthlyFilingFee, autoBillMonthly } = req.body;
+  if (monthlyFilingFee === undefined && autoBillMonthly === undefined) return {};
+  if (!hasPermission(req, 'sales', 'create')) throw new HttpError(403, 'Sales create permission is required to set filing fees');
+  const fee = monthlyFilingFee === undefined ? filing?.monthlyFilingFee
+    : monthlyFilingFee === '' || monthlyFilingFee === null ? undefined : Number(monthlyFilingFee);
+  if (fee !== undefined && (!Number.isFinite(fee) || fee <= 0 || Math.round(fee * 100) <= 0))
+    throw new HttpError(400, 'Enter a positive monthly filing fee');
+  const enabled = autoBillMonthly === undefined ? filing?.autoBillMonthly : autoBillMonthly === true;
+  if (enabled && !fee) throw new HttpError(400, 'Set a monthly fee before enabling automatic billing');
+  return { monthlyFilingFee: fee === undefined ? undefined : Math.round(fee * 100) / 100, autoBillMonthly: Boolean(enabled) };
+};
 const escapeRegex = (s = '') => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
 const populate = (q) =>
@@ -127,7 +143,7 @@ router.get(
       const cs = work.find((w) => String(w.gstFiling) === String(f._id) && w.period === periodOf(w.gstReturnType));
       const type = cs?.gstReturnType || f.returnType;
       const period = periodOf(type);
-      if (!cs && (!f.isRunning || f.startedOn > periodEnd(period))) continue;
+      if (!cs && (!f.isRunning || f.startedOn > periodEnd(period)) && !f.returnsLog?.some((entry) => entry.period === period && entry.status === 'filed')) continue;
       const i = cs ? info.get(String(cs._id)) : null;
       const ret = (kind) => {
         if (!RETURN_RULES[type]) return { status: 'na' };
@@ -164,6 +180,27 @@ router.get(
       });
     }
 
+    const showBilling = hasPermission(req, 'sales', 'view') || hasPermission(req, 'sales', 'create');
+    if (showBilling) {
+      const keysByWork = new Map(work.map((item) => [String(item._id), gstBillKey(item.gstFiling, item.period)]));
+      const sales = await Sale.find({ $or: [
+        { gstBillingKey: { $in: rows.map((row) => gstBillKey(row.filingId, row.period)) } },
+        { customerService: { $in: work.map((item) => item._id) } },
+      ] }).select('gstBillingKey customerService totalAmount balance').lean();
+      const totals = new Map();
+      for (const sale of sales) {
+        const key = sale.gstBillingKey || keysByWork.get(String(sale.customerService));
+        const total = totals.get(key) || { amount: 0, balance: 0 };
+        total.amount += sale.totalAmount || 0;
+        total.balance += Math.max(0, sale.balance || 0);
+        totals.set(key, total);
+      }
+      const fees = new Map(filings.map((filing) => [String(filing._id), filing.monthlyFilingFee]));
+      for (const row of rows) {
+        row.billing = totals.get(gstBillKey(row.filingId, row.period)) || null;
+        if (row.returnType === 'Monthly') row.monthlyFilingFee = fees.get(String(row.filingId));
+      }
+    }
     let list = rows;
     if (mongoose.isValidObjectId(req.query.member)) list = list.filter((r) => r.members.some((m) => String(m._id) === req.query.member));
     if (req.query.search?.trim()) {
@@ -181,9 +218,57 @@ router.get(
     };
     if (req.query.status === 'pending') list = list.filter((r) => !r.done);
     if (req.query.status === 'filed') list = list.filter((r) => r.done);
+    if (req.query.status === 'billing') list = list.filter((r) => r.done && r.billing === null);
     list.sort((a, b) => a.done - b.done || a.customer.businessName.localeCompare(b.customer.businessName) || a.gstNumber.localeCompare(b.gstNumber));
 
     res.json({ today, month, monthLabel: periodLabel(month), quarter, quarterLabel: periodLabel(quarter), stats, data: list });
+  })
+);
+
+async function createPeriodBill(filing, { period, professionalFee, govtFee, saleDate, userId }) {
+    const assignments = await CustomerService.find({ gstFiling: filing._id, period, status: { $ne: 'cancelled' } })
+      .sort({ createdAt: -1 }).lean();
+    const [work] = assignments;
+    const type = work?.gstReturnType || filing.returnType;
+    if (isQuarterly(type) !== period.includes('-Q')) throw new HttpError(400, 'Filing period does not match the return type');
+    const info = work ? (await returnStatus([work])).get(String(work._id)) : null;
+    const filed = RETURN_RULES[type] ? ['gstr1', 'gstr3b'].every((kind) => {
+      const log = filing.returnsLog?.find((entry) => entry.period === period && entry.kind === kind);
+      return log ? log.status === 'filed' : (info?.[kind]?.status || (work?.status === 'completed' ? 'filed' : 'pending')) === 'filed';
+    }) : work?.status === 'completed';
+    if (!filed) throw new HttpError(400, 'Complete the filing before billing this period');
+    const gstBillingKey = gstBillKey(filing._id, period);
+    const duplicate = () => new HttpError(409, 'This GSTIN and filing period already have a linked sale');
+    if (await Sale.exists({ $or: [{ gstBillingKey }, { customerService: { $in: assignments.map((item) => item._id) } }] })) throw duplicate();
+    const data = await buildSale({
+      customer: filing.customer, gstNumber: filing.gstNumber, customerService: work?._id,
+      title: `GST Filing · ${periodLabel(period)}`, professionalFee, govtFee, saleDate, soldBy: userId,
+    });
+    const sale = new Sale({
+      ...data, gstBillingKey, invoiceGroupKey: invoiceGroupFor(data),
+      saleNo: await nextNumber('sale', 'S'), createdBy: userId,
+    });
+    try {
+      await recalcSale(sale);
+    } catch (error) {
+      if (error.code === 11000 && error.keyPattern?.gstBillingKey) throw duplicate();
+      throw error;
+    }
+    return sale;
+}
+
+router.post(
+  '/:id/bill-period',
+  can('gst_filing', 'view'),
+  can('sales', 'create'),
+  asyncHandler(async (req, res) => {
+    const { period } = req.body;
+    if (typeof period !== 'string' || !/^\d{4}-(0[1-9]|1[0-2]|Q[1-4])$/.test(period))
+      throw new HttpError(400, 'Select a valid filing period');
+    const filing = await GstFiling.findById(req.params.id);
+    if (!filing) throw new HttpError(404, 'Filing not found');
+    const sale = await createPeriodBill(filing, { ...req.body, userId: req.user._id });
+    res.status(201).json({ message: `Sale ${sale.saleNo} created for ${periodLabel(period)}` });
   })
 );
 
@@ -217,6 +302,7 @@ router.post(
       gstNumber,
       firmName: gst?.firmName || '',
       returnType: RETURN_TYPES.includes(returnType) ? returnType : 'Monthly',
+      ...billingSettings(req),
       startedOn: day,
       notes,
       addedBy: req.user._id,
@@ -232,8 +318,22 @@ router.put(
   asyncHandler(async (req, res) => {
     const filing = await GstFiling.findById(req.params.id);
     if (!filing) throw new HttpError(404, 'Not found');
+    const previousType = filing.returnType;
+    const previousNotes = filing.notes;
+    const previousFee = filing.monthlyFilingFee;
+    const previousAuto = Boolean(filing.autoBillMonthly);
     if (RETURN_TYPES.includes(req.body.returnType)) filing.returnType = req.body.returnType;
     if (req.body.notes !== undefined) filing.notes = req.body.notes;
+    Object.assign(filing, billingSettings(req, filing));
+    if (previousFee !== filing.monthlyFilingFee || previousAuto !== Boolean(filing.autoBillMonthly)) {
+      const fee = filing.monthlyFilingFee ? `Monthly fee ₹${filing.monthlyFilingFee}` : 'Monthly fee removed';
+      filing.activity.push({
+        action: 'GST filing fee updated', by: req.user._id,
+        note: `${fee} · Automatic billing ${filing.autoBillMonthly ? 'on' : 'off'}`,
+      });
+    }
+    if (previousType !== filing.returnType || previousNotes !== filing.notes)
+      filing.activity.push({ action: 'GST filing details updated', by: req.user._id });
     await filing.save();
     res.json({ message: 'Saved', data: await populate(GstFiling.findById(filing._id)) });
   })
@@ -258,6 +358,7 @@ router.post(
 
     filing.returnsLog = filing.returnsLog || [];
     const idx = filing.returnsLog.findIndex((l) => l.period === period && l.kind === kind);
+    const newlyFiled = status === 'filed' && filing.returnsLog[idx]?.status !== 'filed';
     if (status === 'filed' && (
       filing.returnsLog.some((log, index) => index !== idx && log.arn === arn) ||
       await GstFiling.exists({ _id: { $ne: filing._id }, 'returnsLog.arn': arn })
@@ -270,7 +371,22 @@ router.post(
       arn: status === 'filed' ? arn : undefined,
       updatedBy: req.user._id,
       updatedAt: new Date(),
+      recordedInActivity: true,
     };
+
+    const action = status === 'pending' ? 'GST return reopened' : newlyFiled ? 'GST return filed' : 'GST ARN updated';
+    const previous = filing.returnsLog[idx];
+    const returnName = kind === 'gstr1' ? 'GSTR-1' : 'GSTR-3B';
+    if (previous?.updatedBy && previous.updatedAt && !previous.recordedInActivity) {
+      filing.activity.push({
+        action: previous.status === 'filed' ? 'GST return filed' : 'GST return reopened',
+        period, by: previous.updatedBy, at: previous.updatedAt, note: returnName,
+      });
+    }
+    filing.activity.push({
+      action, period, by: req.user._id, at: entry.updatedAt,
+      note: returnName,
+    });
 
     if (idx >= 0) {
       filing.returnsLog[idx] = entry;
@@ -314,8 +430,23 @@ router.post(
       }
     }
 
+    let autoBill;
+    if (newlyFiled && /^\d{4}-(0[1-9]|1[0-2])$/.test(period)) {
+      const latest = await GstFiling.findById(filing._id);
+      if (latest?.autoBillMonthly && latest.monthlyFilingFee > 0 && latest.returnType === 'Monthly' &&
+        ['gstr1', 'gstr3b'].every((returnKind) => latest.returnsLog.some((log) =>
+          log.period === period && log.kind === returnKind && log.status === 'filed' && log.arn))) {
+        try {
+          const sale = await createPeriodBill(latest, { period, professionalFee: latest.monthlyFilingFee, userId: req.user._id });
+          autoBill = { saleNo: sale.saleNo };
+        } catch (error) {
+          if (error.status !== 409) autoBill = { needsReview: true };
+        }
+      }
+    }
     res.json({
       message: `${kind.toUpperCase()} marked as ${status}`,
+      autoBill,
       data: { period, kind, status, filedOn: day, arn: entry.arn },
     });
   })

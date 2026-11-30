@@ -9,6 +9,7 @@ import { SupportQuery } from '../models/SupportQuery.js';
 import { protect, can, hasPermission } from '../middleware/auth.js';
 import { syncItemFromTask, revertItemForTask } from '../services/scheduleSync.js';
 import { isDoneStatus, STATUSES } from '../services/taskStatus.js';
+import { canAssignTask, taskScope } from '../services/taskAccess.js';
 import { asyncHandler, HttpError } from '../utils/asyncHandler.js';
 import { isDayKey, todayKey } from '../utils/dates.js';
 
@@ -18,10 +19,7 @@ router.use(protect);
 const deny = () => new HttpError(403, 'You do not have access to this');
 const escapeRegex = (s = '') => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 const isOwn = (req, task) => String(task.assignedTo?._id || task.assignedTo) === String(req.user._id);
-const visibleTasks = (req) => ({
-  $or: [{ supportQuery: null }, { assignedTo: req.user._id }, { createdBy: req.user._id }],
-});
-const findVisibleTask = (req) => Task.findOne({ _id: req.params.id, ...visibleTasks(req) });
+const findVisibleTask = (req, scope) => Task.findOne({ _id: req.params.id, ...scope });
 
 const populate = (q) =>
   q
@@ -57,6 +55,10 @@ async function buildQuery(q) {
   if (q.type && q.type !== 'all') query.type = q.type;
   if (q.client && q.client !== 'all' && mongoose.isValidObjectId(q.client)) query.client = q.client;
   if (q.assignedTo && q.assignedTo !== 'all' && mongoose.isValidObjectId(q.assignedTo)) query.assignedTo = q.assignedTo;
+  if (['team', 'admin', 'superadmin'].includes(q.assigneeRole)) {
+    const ids = await User.distinct('_id', { role: q.assigneeRole });
+    query.$and = [{ assignedTo: { $in: ids } }];
+  }
   if (q.status && q.status !== 'all') query.status = { $regex: `^${escapeRegex(q.status)}$`, $options: 'i' };
   if (q.search?.trim()) {
     const rx = { $regex: escapeRegex(q.search.trim()), $options: 'i' };
@@ -93,13 +95,12 @@ async function calendarFor(query, from, to) {
 // Tasks Management list (needs Tasks → View).
 router.get(
   '/',
-  can('tasks', 'view'),
   asyncHandler(async (req, res) => {
     const query = await buildQuery(req.query);
     const today = todayKey();
     const startDate = isDayKey(req.query.startDate) ? req.query.startDate : today;
     const endDate = isDayKey(req.query.endDate) ? req.query.endDate : startDate;
-    const listQuery = { $and: [query, visibleTasks(req)], dueDate: { $gte: startDate, $lte: endDate } };
+    const listQuery = { $and: [query, await taskScope(req.user)], dueDate: { $gte: startDate, $lte: endDate } };
     const limit = Math.min(500, parseInt(req.query.limit) || 500);
 
     const [tasks, total] = await Promise.all([
@@ -112,11 +113,10 @@ router.get(
 
 router.get(
   '/calendar',
-  can('tasks', 'view'),
   asyncHandler(async (req, res) => {
     const query = await buildQuery(req.query);
     const [from, to] = monthRange(isDayKey(req.query.month) ? req.query.month : todayKey());
-    res.json({ data: await calendarFor({ $and: [query, visibleTasks(req)] }, from, to) });
+    res.json({ data: await calendarFor({ $and: [query, await taskScope(req.user)] }, from, to) });
   })
 );
 
@@ -132,9 +132,8 @@ router.get(
 router.get(
   '/:id',
   asyncHandler(async (req, res) => {
-    const task = await populate(findVisibleTask(req)).populate('statusHistory.updatedBy', 'name').populate('pendingReasons.updatedBy', 'name');
+    const task = await populate(findVisibleTask(req, await taskScope(req.user))).populate('statusHistory.updatedBy', 'name').populate('pendingReasons.updatedBy', 'name');
     if (!task) throw new HttpError(404, 'Task not found');
-    if (!isOwn(req, task) && !hasPermission(req, 'tasks', 'view')) throw deny();
     const supportDetails = task.supportQuery
       ? await SupportQuery.findById(task.supportQuery).select('category answers').lean()
       : undefined;
@@ -142,10 +141,11 @@ router.get(
   })
 );
 
-async function validateAssignee(id) {
+async function validateAssignee(id, actor) {
   if (!mongoose.isValidObjectId(id)) throw new HttpError(400, 'Select who the task is for');
-  const user = await User.findOne({ _id: id, isActive: true });
+  const user = await User.findOne({ _id: id, isActive: true, deletedAt: null });
   if (!user) throw new HttpError(400, 'Select an active member');
+  if (actor && !canAssignTask(actor, user)) throw deny();
   return user;
 }
 
@@ -158,7 +158,7 @@ router.post(
     if (itemId ? !hasPermission(req, 'schedule', 'manage') : !hasPermission(req, 'tasks', 'create')) throw deny();
 
     data.assignedTo = data.assignedTo || String(req.user._id);
-    await validateAssignee(data.assignedTo);
+    await validateAssignee(data.assignedTo, req.user);
     if (!data.title?.trim()) throw new HttpError(400, 'Task title is required');
     if (!isDayKey(data.dueDate)) throw new HttpError(400, 'Please pick a due date');
     if (data.dueDate < todayKey()) throw new HttpError(400, 'Due date cannot be in the past');
@@ -202,7 +202,7 @@ router.post(
       if (!data.title?.trim() || !isDayKey(data.dueDate) || data.dueDate < today) throw new HttpError(400, 'Every task needs a title and a date from today onwards');
       prepared.push({ ...data, type: data.type || (data.client ? 'Team' : 'Personal'), createdBy: req.user._id });
     }
-    await Promise.all([...new Set(prepared.map((p) => String(p.assignedTo)))].map(validateAssignee));
+    await Promise.all([...new Set(prepared.map((p) => String(p.assignedTo)))].map((id) => validateAssignee(id, req.user)));
     const created = await Task.insertMany(prepared);
     res.status(201).json({ message: `${created.length} tasks created successfully`, count: created.length });
   })
@@ -210,13 +210,13 @@ router.post(
 
 // Tasks linked to a schedule item can also be managed by Schedule → Manage.
 const canManageTask = (req, task, action) =>
-  task.supportQuery ? String(task.createdBy) === String(req.user._id)
-    : hasPermission(req, 'tasks', action) || (task.scheduleItem && hasPermission(req, 'schedule', 'manage'));
+  (action === 'edit' && req.user.role === 'admin') || hasPermission(req, 'tasks', action)
+    || (task.scheduleItem && hasPermission(req, 'schedule', 'manage'));
 
 router.put(
   '/:id',
   asyncHandler(async (req, res) => {
-    const task = await findVisibleTask(req);
+    const task = await findVisibleTask(req, await taskScope(req.user));
     if (!task) throw new HttpError(404, 'Task not found');
     if (!canManageTask(req, task, 'edit')) throw deny();
 
@@ -225,7 +225,7 @@ router.put(
       if (!isDayKey(data.dueDate)) throw new HttpError(400, 'Please pick a due date');
       if (data.dueDate < todayKey()) throw new HttpError(400, 'Due date cannot be in the past');
     }
-    if (data.assignedTo && String(data.assignedTo) !== String(task.assignedTo)) await validateAssignee(data.assignedTo);
+    if (data.assignedTo && String(data.assignedTo) !== String(task.assignedTo)) await validateAssignee(data.assignedTo, req.user);
     if (data.assignedTo === null) delete data.assignedTo;
     if (task.scheduleItem) delete data.client; // stays with its customer
     if (data.status && isDoneStatus(data.status) && !isDoneStatus(task.status)) {
@@ -245,6 +245,8 @@ router.put(
       task.requiresChecklistCompletion = Boolean(checklist);
     }
 
+    if (task.modifiedPaths().some((path) => path !== 'status' && path !== 'statusHistory' && path !== 'completedAt'))
+      task.activity.push({ action: 'Task edited', by: req.user._id });
     await task.save();
     await syncItemFromTask(task);
     res.json({ data: await populate(Task.findById(task._id)) });
@@ -256,7 +258,7 @@ router.patch(
   '/:id/status',
   asyncHandler(async (req, res) => {
     const { status, note } = req.body;
-    const task = await findVisibleTask(req);
+    const task = await findVisibleTask(req, await taskScope(req.user));
     if (!task) throw new HttpError(404, 'Task not found');
     if (!isOwn(req, task) && !canManageTask(req, task, 'edit')) throw deny();
     if (!STATUSES.includes(status)) throw new HttpError(400, 'Unknown status');
@@ -278,7 +280,7 @@ router.patch(
 router.put(
   '/:id/checklist/:index',
   asyncHandler(async (req, res) => {
-    const task = await findVisibleTask(req);
+    const task = await findVisibleTask(req, await taskScope(req.user));
     if (!task) throw new HttpError(404, 'Task not found');
     if (!isOwn(req, task) && !canManageTask(req, task, 'edit')) throw deny();
     const i = parseInt(req.params.index);
@@ -286,6 +288,7 @@ router.put(
     const item = task.checklist[i];
     item.isCompleted = !item.isCompleted;
     item.completedAt = item.isCompleted ? new Date() : undefined;
+    task.activity.push({ action: item.isCompleted ? 'Checklist item completed' : 'Checklist item reopened', note: item.text, by: req.user._id });
     await task.save();
     res.json({ data: task });
   })
@@ -294,7 +297,7 @@ router.put(
 router.delete(
   '/:id',
   asyncHandler(async (req, res) => {
-    const task = await findVisibleTask(req);
+    const task = await findVisibleTask(req, await taskScope(req.user));
     if (!task) throw new HttpError(404, 'Task not found');
     if (!canManageTask(req, task, 'delete')) throw deny();
     await task.deleteOne();
@@ -309,7 +312,7 @@ router.post(
   asyncHandler(async (req, res) => {
     const ids = (req.body.taskIds || []).filter((id) => mongoose.isValidObjectId(id));
     if (!ids.length) throw new HttpError(400, 'No tasks selected');
-    const filter = { _id: { $in: ids }, $or: [{ supportQuery: null }, { createdBy: req.user._id }] };
+    const filter = { _id: { $in: ids }, ...await taskScope(req.user) };
     const tasks = await Task.find(filter);
     await Task.deleteMany(filter);
     for (const t of tasks) await revertItemForTask(t);
@@ -320,8 +323,8 @@ router.post(
 // Bulk change of status or due date.
 router.put(
   '/bulk/update',
-  can('tasks', 'edit'),
   asyncHandler(async (req, res) => {
+    if (req.user.role !== 'admin' && !hasPermission(req, 'tasks', 'edit')) throw deny();
     const ids = (req.body.taskIds || []).filter((id) => mongoose.isValidObjectId(id));
     const { status, dueDate } = req.body.updates || {};
     if (!ids.length) throw new HttpError(400, 'No tasks selected');
@@ -329,7 +332,7 @@ router.put(
     if (dueDate && (!isDayKey(dueDate) || dueDate < todayKey())) throw new HttpError(400, 'Pick a date from today onwards');
     if (!status && !dueDate) throw new HttpError(400, 'Nothing to update');
 
-    const scope = dueDate ? { $or: [{ supportQuery: null }, { createdBy: req.user._id }] } : visibleTasks(req);
+    const scope = await taskScope(req.user);
     const tasks = await Task.find({ _id: { $in: ids }, ...scope });
     let skipped = 0;
     for (const t of tasks) {
@@ -339,7 +342,10 @@ router.put(
         t.completedAt = isDoneStatus(status) ? new Date() : undefined;
         t.statusHistory.push({ status, note: 'Bulk update', updatedBy: req.user._id });
       }
-      if (dueDate) t.dueDate = dueDate;
+      if (dueDate && dueDate !== t.dueDate) {
+        t.dueDate = dueDate;
+        t.activity.push({ action: 'Task due date changed', note: dueDate, by: req.user._id });
+      }
       await t.save();
       await syncItemFromTask(t);
     }
@@ -351,6 +357,31 @@ router.put(
 );
 
 // Reasons for still-pending tasks, given at clock-out.
+router.post(
+  '/handover',
+  asyncHandler(async (req, res) => {
+    const { taskIds, assignedTo } = req.body;
+    if (!Array.isArray(taskIds) || !taskIds.length || taskIds.length > 500 ||
+      taskIds.some((id) => typeof id !== 'string' || !mongoose.isValidObjectId(id))) {
+      throw new HttpError(400, 'Select up to 500 tasks to hand over');
+    }
+    const member = await validateAssignee(assignedTo);
+    if (String(member._id) === String(req.user._id)) throw new HttpError(400, 'Select another member');
+    if (member.role === 'superadmin' && req.user.role !== 'superadmin') throw deny();
+    const filter = {
+      _id: { $in: taskIds },
+      assignedTo: req.user._id,
+      status: { $not: /^\s*(done|completed|approved|posted)\s*$/i },
+    };
+    const { modifiedCount } = await Task.updateMany(filter, {
+      $set: { assignedTo: member._id },
+      $push: { activity: { action: 'Task handed over', note: `Assigned to ${member.name}`, by: req.user._id, at: new Date() } },
+    });
+    if (!modifiedCount) throw new HttpError(409, 'The selected tasks are no longer open or assigned to you');
+    res.json({ modifiedCount, message: `${modifiedCount} task(s) assigned to ${member.name}` });
+  })
+);
+
 router.post(
   '/pending-reasons',
   asyncHandler(async (req, res) => {

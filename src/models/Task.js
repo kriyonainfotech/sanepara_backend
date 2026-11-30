@@ -36,6 +36,12 @@ const taskSchema = new mongoose.Schema(
         updatedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User' },
       },
     ],
+    activity: [{
+      action: { type: String, required: true },
+      note: String,
+      by: { type: mongoose.Schema.Types.ObjectId, ref: 'User', required: true },
+      at: { type: Date, default: Date.now },
+    }],
     pendingReasons: [
       {
         reason: String,

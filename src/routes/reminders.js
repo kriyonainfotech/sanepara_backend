@@ -38,7 +38,8 @@ async function ensureRows(month) {
   return running;
 }
 
-const populate = (q) => q.populate('customer', 'businessName contactPerson phone gstNumber').populate('sends.by', 'name');
+const populate = (q) => q.populate('customer', 'businessName contactPerson phone gstNumber')
+  .populate('sends.by', 'name').populate('callDone.by', 'name');
 
 router.get(
   '/',
@@ -76,6 +77,8 @@ router.put(
       if (typeof req.body[k] !== 'boolean') continue;
       row[k] = req.body[k] ? { received: true, receivedOn: todayKey(), by: req.user._id } : { received: false };
     }
+    if (req.body.callDone === true && !row.callDone) row.callDone = { at: new Date(), by: req.user._id };
+    if (req.body.callDone === false) row.callDone = undefined;
     await row.save();
     res.json({ message: 'Updated', data: await populate(BillReminder.findById(row._id)) });
   })

@@ -3,6 +3,9 @@ import mongoose from 'mongoose';
 import { User } from '../models/User.js';
 import { Attendance } from '../models/Attendance.js';
 import { Customer } from '../models/Customer.js';
+import { DeletedCustomer } from '../models/DeletedCustomer.js';
+import { GstFiling } from '../models/GstFiling.js';
+import { BillReminder } from '../models/BillReminder.js';
 import { Sale } from '../models/Sale.js';
 import { SalePayment } from '../models/SalePayment.js';
 import { Task } from '../models/Task.js';
@@ -29,9 +32,11 @@ router.get(
       { $project: { action: { $literal: action }, title, date: '$createdAt', ...extra } },
     ];
     const entries = await Task.aggregate([
-      { $match: { $or: [{ createdBy: member }, { 'statusHistory.updatedBy': member }, { 'pendingReasons.updatedBy': member }] } },
+      { $match: { $or: [{ createdBy: member }, { 'statusHistory.updatedBy': member }, { 'pendingReasons.updatedBy': member }, { 'activity.by': member }] } },
       { $project: {
         title: 1,
+        customer: '$client',
+        customerService: 1,
         events: { $concatArrays: [
           { $cond: [{ $eq: ['$createdBy', member] }, [{ actor: member, action: 'Task created', date: '$createdAt' }], []] },
           { $map: { input: { $ifNull: ['$statusHistory', []] }, as: 'event', in: {
@@ -40,11 +45,14 @@ router.get(
           { $map: { input: { $ifNull: ['$pendingReasons', []] }, as: 'event', in: {
             actor: '$$event.updatedBy', action: 'Pending reason added', date: '$$event.date', note: '$$event.reason',
           } } },
+          { $map: { input: { $ifNull: ['$activity', []] }, as: 'event', in: {
+            actor: '$$event.by', action: '$$event.action', date: '$$event.at', note: '$$event.note',
+          } } },
         ] },
       } },
       { $unwind: { path: '$events', includeArrayIndex: 'eventIndex' } },
       { $match: { 'events.actor': member } },
-      { $project: { title: 1, eventIndex: 1, action: '$events.action', date: '$events.date', note: '$events.note' } },
+      { $project: { title: 1, customer: 1, customerService: 1, eventIndex: 1, action: '$events.action', date: '$events.date', note: '$events.note' } },
       union(CustomerService, [
         { $match: { 'remarks.author': member } },
         { $unwind: { path: '$remarks', includeArrayIndex: 'eventIndex' } },
@@ -52,11 +60,54 @@ router.get(
         { $project: { service: 1, customer: 1, periodLabel: 1, eventIndex: 1, action: { $literal: 'Service remark added' }, date: '$remarks.date', note: '$remarks.note' } },
       ]),
       union(CustomerService, created('assignedBy', 'Service assigned', '$firmName', { service: 1, customer: 1, periodLabel: 1 })),
-      union(Customer, created('addedBy', 'Customer added', '$businessName')),
+      union(Customer, created('addedBy', 'Customer added', '$businessName', { clientName: '$businessName' })),
+      union(DeletedCustomer, [
+        { $match: { $or: [{ addedBy: member }, { deletedBy: member }] } },
+        { $lookup: { from: Customer.collection.name, localField: '_id', foreignField: '_id', as: 'liveCustomer' } },
+        { $match: { 'liveCustomer.0': { $exists: false } } },
+        { $project: {
+          clientName: '$businessName',
+          events: [
+            { actor: '$addedBy', action: 'Customer added', date: '$createdAt' },
+            { actor: '$deletedBy', action: 'Customer deleted', date: '$deletedAt' },
+          ],
+        } },
+        { $unwind: { path: '$events', includeArrayIndex: 'eventIndex' } },
+        { $match: { 'events.actor': member } },
+        { $project: { clientName: 1, eventIndex: 1, action: '$events.action', date: '$events.date' } },
+      ]),
       union(User, created('createdBy', 'Team member added', '$name')),
       union(User, created('_id', 'Account created', '$name')),
-      union(Sale, created('createdBy', 'Sale created', '$title')),
+      union(Sale, created('createdBy', 'Sale created', '$title', { customer: 1 })),
       union(SalePayment, created('receivedBy', 'Payment recorded', '$receipt', { customer: 1, amount: 1 })),
+      union(GstFiling, [
+        { $match: { $or: [{ 'activity.by': member }, { 'history.by': member }, { 'returnsLog.updatedBy': member }] } },
+        { $project: {
+          customer: 1,
+          title: '$gstNumber',
+          events: { $concatArrays: [
+            { $ifNull: ['$activity', []] },
+            { $map: { input: { $ifNull: ['$history', []] }, as: 'event', in: {
+              by: '$$event.by', at: '$$event.at', action: { $concat: ['GST filing ', { $toLower: '$$event.action' }] },
+            } } },
+            { $map: {
+              input: { $filter: { input: { $ifNull: ['$returnsLog', []] }, as: 'entry', cond: { $ne: [{ $ifNull: ['$$entry.recordedInActivity', false] }, true] } } },
+              as: 'entry', in: {
+                by: '$$entry.updatedBy', at: '$$entry.updatedAt', period: '$$entry.period',
+                action: { $cond: [{ $eq: ['$$entry.status', 'filed'] }, 'GST return filed', 'GST return reopened'] },
+                note: { $cond: [{ $eq: ['$$entry.kind', 'gstr1'] }, 'GSTR-1', 'GSTR-3B'] },
+              },
+            } },
+          ] },
+        } },
+        { $unwind: { path: '$events', includeArrayIndex: 'eventIndex' } },
+        { $match: { 'events.by': member } },
+        { $project: { customer: 1, title: 1, eventIndex: 1, action: '$events.action', date: '$events.at', note: '$events.note', periodLabel: '$events.period' } },
+      ]),
+      union(BillReminder, [
+        { $match: { 'callDone.by': member } },
+        { $project: { customer: 1, action: { $literal: 'Reminder call marked done' }, date: '$callDone.at', periodLabel: '$month' } },
+      ]),
       union(Attendance, [
         { $match: { user: member, manual: { $ne: true } } },
         { $project: { events: [
@@ -73,10 +124,17 @@ router.get(
     ]);
     const hasMore = !loadRemaining && entries.length > pageSize;
     const page = loadRemaining ? entries : entries.slice(0, pageSize);
-    await CustomerService.populate(page, [{ path: 'service', select: 'name' }, { path: 'customer', select: 'businessName' }]);
+    await CustomerService.populate(page, [
+      { path: 'service', select: 'name' },
+      { path: 'customer', select: 'businessName' },
+      { path: 'customerService', model: CustomerService, select: 'customer', populate: { path: 'customer', select: 'businessName' } },
+    ]);
     res.json({
-      entries: page.map(({ action, title, date, note, service, customer, periodLabel, amount }) => ({
-        action, title: [title, service?.name, customer?.businessName, periodLabel].filter(Boolean).join(' · '), date, note, amount,
+      entries: page.map(({ action, title, date, note, service, customer, customerService, clientName, periodLabel, amount }) => ({
+        action,
+        title: [title, service?.name, periodLabel].filter(Boolean).join(' · '),
+        clientName: clientName || customer?.businessName || customerService?.customer?.businessName,
+        date, note, amount,
       })),
       nextOffset: hasMore ? offset + pageSize : null,
     });

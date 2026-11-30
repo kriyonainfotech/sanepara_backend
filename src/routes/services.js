@@ -30,6 +30,18 @@ const canList = (req, _res, next) =>
     : next(new HttpError(403, 'You do not have access to this'));
 
 router.get(
+  '/sale-options',
+  (req, _res, next) => ['view', 'create', 'edit'].some((action) => hasPermission(req, 'sales', action))
+    ? next()
+    : next(new HttpError(403, 'You do not have access to this')),
+  asyncHandler(async (_req, res) => {
+    const services = await Service.find({ isActive: { $ne: false } }).select('name price')
+      .collation({ locale: 'en', numericOrdering: true }).sort({ name: 1 }).lean();
+    res.json({ services });
+  })
+);
+
+router.get(
   '/',
   canList,
   asyncHandler(async (req, res) => {

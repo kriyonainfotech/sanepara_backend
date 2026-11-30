@@ -8,6 +8,15 @@ const gstFilingSchema = new mongoose.Schema(
     gstNumber: { type: String, trim: true, uppercase: true, default: '' },
     firmName: { type: String, trim: true, default: '' }, // copied from the customer's GST entry
     returnType: { type: String, enum: ['Monthly', 'Quarterly (QRMP)', 'Composition'], default: 'Monthly' },
+    monthlyFilingFee: { type: Number, min: 0 },
+    autoBillMonthly: { type: Boolean, default: false },
+    activity: [{
+      action: { type: String, required: true },
+      period: String,
+      note: String,
+      by: { type: mongoose.Schema.Types.ObjectId, ref: 'User', required: true },
+      at: { type: Date, default: Date.now },
+    }],
     isRunning: { type: Boolean, default: true },
     startedOn: { type: String, required: true }, // 'YYYY-MM-DD'
     stoppedOn: { type: String },
@@ -32,6 +41,7 @@ const gstFilingSchema = new mongoose.Schema(
         arn: { type: String, match: /^[A-Z0-9]{15}$/ },
         updatedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User' },
         updatedAt: { type: Date, default: Date.now },
+        recordedInActivity: Boolean,
       },
     ],
     // Periods whose GST work was already created, so deleting that work does not bring it back.
@@ -56,5 +66,6 @@ const gstFilingSchema = new mongoose.Schema(
 
 gstFilingSchema.index({ isRunning: 1 });
 gstFilingSchema.index({ customer: 1, gstNumber: 1 }, { unique: true });
+gstFilingSchema.index({ 'activity.by': 1 });
 
 export const GstFiling = mongoose.model('GstFiling', gstFilingSchema);

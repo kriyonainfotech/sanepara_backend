@@ -37,15 +37,19 @@ router.get(
         { $group: { _id: '$date', collection: { $sum: '$amount' }, govt: { $sum: '$govtPart' }, net: { $sum: '$professionalPart' }, count: { $sum: 1 } } },
       ]),
       expenseTotals({ $gte: from, $lte: to }, '$date', 'expense'),
-      Sale.aggregate([{ $match: { saleDate: { $gte: from, $lte: to } } }, { $group: { _id: null, total: { $sum: '$totalAmount' }, professional: { $sum: '$professionalFee' }, count: { $sum: 1 } } }]),
+      Sale.aggregate([
+        { $match: { saleDate: { $gte: from, $lte: to } } },
+        { $group: { _id: '$saleDate', total: { $sum: '$totalAmount' }, count: { $sum: 1 } } },
+      ]),
     ]);
     const payBy = Object.fromEntries(payments.map((p) => [p._id, p]));
     const expBy = Object.fromEntries(expenses.map((e) => [e._id, e]));
+    const salesBy = Object.fromEntries(salesAgg.map((s) => [s._id, s]));
     const heads = settings.heads || [];
     const today = todayKey();
 
     const days = eachDay(from, to)
-      .filter((d) => d <= today || payBy[d] || expBy[d])
+      .filter((d) => d <= today || payBy[d] || expBy[d] || salesBy[d])
       .map((date) => {
         const p = payBy[date] || {};
         const net = r2(p.net);
@@ -53,6 +57,7 @@ router.get(
         const expense = r2(expBy[date]?.expense);
         return {
           date,
+          sales: r2(salesBy[date]?.total),
           collection: r2(p.collection),
           govt: r2(p.govt),
           net,
@@ -78,7 +83,6 @@ router.get(
     };
     totals.remaining = r2(totals.limit - totals.expense);
 
-    const s = salesAgg[0] || {};
     res.json({
       month,
       settings,
@@ -87,8 +91,8 @@ router.get(
       goals: {
         salesGoal: Number(goal.salesGoal) || 0,
         collectionGoal: Number(goal.collectionGoal) || 0,
-        sales: r2(s.total),
-        salesCount: s.count || 0,
+        sales: r2(salesAgg.reduce((total, day) => total + day.total, 0)),
+        salesCount: salesAgg.reduce((total, day) => total + day.count, 0),
         collection: totals.collection,
       },
     });

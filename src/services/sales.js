@@ -67,6 +67,7 @@ export async function buildSale(body, existing) {
       if (!cs || String(cs.customer) !== String(customerId)) throw new HttpError(400, 'That service is not assigned to this customer');
       data.customerService = cs._id;
       data.service = cs.service;
+      if (cs.gstFiling && cs.period) data.gstBillingKey = `${cs.gstFiling}:${cs.period}`;
       if (cs.gstNumber) gstNumber = cs.gstNumber;
     } else {
       data.customerService = undefined;
@@ -77,6 +78,10 @@ export async function buildSale(body, existing) {
   }
 
   Object.assign(data, firmOf(customer, gstNumber));
+  if (existing?.gstBillingKey && (
+    String(data.customer) !== String(existing.customer) || data.gstNumber !== existing.gstNumber ||
+    (body.customerService !== undefined && String(data.customerService || '') !== String(existing.customerService || ''))
+  )) throw new HttpError(400, 'A GST filing sale must stay linked to its original client, GSTIN and period');
 
   const title = (body.title ?? existing?.title)?.trim();
   if (!title) throw new HttpError(400, 'Add what the sale is for');

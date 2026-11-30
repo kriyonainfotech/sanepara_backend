@@ -76,8 +76,27 @@ export async function movements(bankId, from, to) {
     B2BPayout.find({ bank, paidOn: date }).populate('partner', 'name firmName').populate('paidBy', 'name').populate('bank', 'name').lean(),
     BankEntry.find({ ...(id && { $or: [{ bank: id }, { toBank: id }] }), date }).populate('bank toBank', 'name').populate('createdBy', 'name').lean(),
   ]);
+  const receiptGroups = new Map();
+  for (const payment of sales) {
+    const key = payment.receipt ? `${payment.bank?._id}:${payment.date}:${payment.receipt}` : String(payment._id);
+    if (!receiptGroups.has(key)) receiptGroups.set(key, []);
+    receiptGroups.get(key).push(payment);
+  }
+  const saleRows = Array.from(receiptGroups.values(), (parts) => {
+    const [payment] = parts;
+    const customers = [...new Set(parts.map((p) => p.customer?.businessName).filter(Boolean))];
+    const detail = parts.length > 1 ? parts.map((p) => p.sale?.saleNo) : [payment.sale?.saleNo, payment.sale?.title];
+    return {
+      _id: payment._id, source: 'sale', date: payment.date, account: acc(payment.bank),
+      in: r2(parts.reduce((total, p) => total + p.amount, 0)), out: 0, mode: payment.mode,
+      title: customers.join(' / ') || 'Sale payment',
+      sub: [payment.receipt, payment.reference, ...detail].filter(Boolean).join(' · '),
+      by: payment.receivedBy?.name, createdAt: payment.createdAt,
+      saleId: parts.length === 1 ? payment.sale?._id : undefined,
+    };
+  });
   const rows = [
-    ...sales.map((p) => ({ _id: p._id, source: 'sale', date: p.date, account: acc(p.bank), in: p.amount, out: 0, mode: p.mode, title: name(p.customer, 'businessName') || 'Sale payment', sub: [p.sale?.saleNo, p.sale?.title, p.reference].filter(Boolean).join(' · '), by: p.receivedBy?.name, createdAt: p.createdAt, saleId: p.sale?._id })),
+    ...saleRows,
     ...expenses.map((e) => ({ _id: e._id, source: 'expense', date: e.date, account: acc(e.bank), in: 0, out: e.amount, mode: e.mode, title: e.paidTo || e.account, sub: [e.paidTo ? e.account : '', e.note].filter(Boolean).join(' · '), by: e.createdBy?.name, createdAt: e.createdAt })),
     ...salaries.map((s) => ({ _id: s._id, source: 'salary', date: s.paidOn, account: acc(s.bank), in: 0, out: s.amount, mode: s.mode, title: `Salary · ${s.user?.name || 'Member'}`, sub: [s.month, s.note].filter(Boolean).join(' · '), by: s.paidBy?.name, createdAt: s.createdAt })),
     ...payouts.map((p) => ({ _id: p._id, source: 'b2b', date: p.paidOn, account: acc(p.bank), in: 0, out: p.amount, mode: p.mode, title: `B2B payout · ${name(p.partner, 'name', 'firmName')}`, sub: p.note || '', by: p.paidBy?.name, createdAt: p.createdAt })),

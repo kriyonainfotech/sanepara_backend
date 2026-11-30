@@ -13,6 +13,12 @@ const billReminderSchema = new mongoose.Schema(
     customer: { type: mongoose.Schema.Types.ObjectId, ref: 'Customer', required: true },
     purchase: { type: receivedSchema, default: () => ({}) },
     sales: { type: receivedSchema, default: () => ({}) },
+    callDone: {
+      type: new mongoose.Schema({
+        at: { type: Date, required: true },
+        by: { type: mongoose.Schema.Types.ObjectId, ref: 'User', required: true },
+      }, { _id: false }),
+    },
     sends: [
       {
         at: { type: Date, default: Date.now },

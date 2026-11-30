@@ -6,6 +6,7 @@ import { isDayKey, todayKey } from '../utils/dates.js';
 import { ScheduleItem } from '../models/ScheduleItem.js';
 import { CustomerService } from '../models/CustomerService.js';
 import { isDoneStatus } from './taskStatus.js';
+import { canAssignTask } from './taskAccess.js';
 
 // CustomerService status follows its schedule items.
 export async function syncCustomerService(customerServiceId) {
@@ -123,10 +124,14 @@ export async function syncServiceTasks(oldTasks, service, userId) {
   }
 }
 
-export async function validateSchedule(body) {
+export async function validateSchedule(body, actor) {
   const { assignedTo, dueDate } = body;
-  if (!mongoose.isValidObjectId(assignedTo) || !(await User.exists({ _id: assignedTo, isActive: true })))
+  const assignee = mongoose.isValidObjectId(assignedTo)
+    ? await User.findOne({ _id: assignedTo, isActive: true, deletedAt: null }).select('role')
+    : null;
+  if (!assignee)
     throw new HttpError(400, 'Select an active team member');
+  if (!canAssignTask(actor, assignee)) throw new HttpError(403, 'You cannot assign tasks to this member');
   if (!isDayKey(dueDate)) throw new HttpError(400, 'Please pick a date');
   if (dueDate < todayKey()) throw new HttpError(400, 'Date cannot be in the past');
   const taskTime = /^\d{2}:\d{2}$/.test(body.taskTime || '') ? body.taskTime : undefined;
