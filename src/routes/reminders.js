@@ -30,12 +30,10 @@ function buildMessage(template, row, firm) {
 }
 
 // Make sure every running-GST customer has a row for the month.
-async function ensureRows(month) {
-  const running = await GstFiling.find({ isRunning: true }).distinct('customer');
+async function ensureRows(month, running) {
   const existing = new Set((await BillReminder.find({ month, customer: { $in: running } }).distinct('customer')).map(String));
   const missing = running.filter((id) => !existing.has(String(id)));
   if (missing.length) await BillReminder.insertMany(missing.map((customer) => ({ month, customer })), { ordered: false }).catch((e) => { if (e.code !== 11000) throw e; });
-  return running;
 }
 
 const populate = (q) => q.populate('customer', 'businessName contactPerson phone gstNumber')
@@ -46,13 +44,25 @@ router.get(
   can('reminders', 'view'),
   asyncHandler(async (req, res) => {
     const month = isMonth(req.query.month) ? req.query.month : defaultMonth();
-    const running = await ensureRows(month);
+    const filings = await GstFiling.find({ isRunning: true }).select('customer gstNumber -_id').lean();
+    const activeGstins = new Map();
+    for (const { customer, gstNumber } of filings) {
+      const id = String(customer);
+      if (!activeGstins.has(id)) activeGstins.set(id, []);
+      if (gstNumber) activeGstins.get(id).push(gstNumber);
+    }
+    const running = [...activeGstins.keys()];
+    await ensureRows(month, running);
     const [rows, settings] = await Promise.all([populate(BillReminder.find({ month, customer: { $in: running } })).lean(), getSetting('reminders')]);
     rows.sort((a, b) => (a.customer?.businessName || '').localeCompare(b.customer?.businessName || ''));
     const done = rows.filter((r) => r.purchase.received && r.sales.received).length;
     res.json({
       month,
-      data: rows.map((r) => ({ ...r, hasMobile: Boolean(waNumber(r.customer?.phone)) })),
+      data: rows.map((r) => ({
+        ...r,
+        activeGstins: activeGstins.get(String(r.customer?._id)) || [],
+        hasMobile: Boolean(waNumber(r.customer?.phone)),
+      })),
       stats: {
         total: rows.length,
         complete: done,

@@ -120,10 +120,15 @@ router.get(
     const month = /^\d{4}-(0[1-9]|1[0-2])$/.test(req.query.month || '') ? req.query.month : prevMonthOf(today);
     const quarter = `${month.slice(0, 4)}-Q${Math.ceil(Number(month.slice(5)) / 3)}`;
     const periodOf = (type) => (isQuarterly(type) ? quarter : month);
+    const customerScope = {};
+    if (req.query.customer !== undefined) {
+      if (!mongoose.isValidObjectId(req.query.customer)) throw new HttpError(400, 'Select a valid customer');
+      customerScope.customer = req.query.customer;
+    }
 
     const [filings, work, { overrides = {} }] = await Promise.all([
-      GstFiling.find().populate('customer', 'businessName contactPerson phone gstNumber').lean(),
-      CustomerService.find({ gstFiling: { $exists: true }, period: { $in: [month, quarter] }, status: { $ne: 'cancelled' } }).sort({ createdAt: -1 }).lean(),
+      GstFiling.find(customerScope).populate('customer', 'businessName contactPerson phone gstNumber').lean(),
+      CustomerService.find({ ...customerScope, gstFiling: { $exists: true }, period: { $in: [month, quarter] }, status: { $ne: 'cancelled' } }).sort({ createdAt: -1 }).lean(),
       getSetting('compliance'),
     ]);
     const info = await returnStatus(work);
