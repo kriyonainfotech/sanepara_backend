@@ -20,14 +20,26 @@ const SHIFT_FIELDS = 'name role designation shiftStart shiftEnd fullDayHours hal
 // Tasks that matter at clock-out: due today or earlier and not done.
 async function openTasksFor(userId) {
   const tasks = await Task.find({ assignedTo: userId, dueDate: { $lte: todayKey() } })
-    .select('title description status dueDate isDailyTask taskCategory pendingReasons client')
+    .select('title description status dueDate isDailyTask taskCategory pendingReasons client customerService order')
     .populate('client', 'businessName')
     .lean();
   const open = tasks.filter((t) => !isDoneStatus(t.status));
+  const firstOpenByService = new Map();
+  const pendingWork = [];
+  for (const task of open) {
+    if (!task.customerService) {
+      pendingWork.push(task);
+      continue;
+    }
+    const key = String(task.customerService);
+    const previous = firstOpenByService.get(key);
+    if (!previous || (task.order ?? Infinity) < (previous.order ?? Infinity)) firstOpenByService.set(key, task);
+  }
+  pendingWork.push(...firstOpenByService.values());
   const todayStart = new Date(`${todayKey()}T00:00:00+05:30`);
   return {
     daily: open.filter((t) => t.isDailyTask && t.dueDate === todayKey()),
-    pending: open
+    pending: pendingWork
       .filter((t) => !(t.isDailyTask && t.dueDate === todayKey()))
       .map((t) => ({ ...t, reasonGivenToday: (t.pendingReasons || []).some((p) => new Date(p.date) >= todayStart) })),
   };

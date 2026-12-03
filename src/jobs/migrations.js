@@ -12,7 +12,13 @@ import { createItemsForAssignment, syncCustomerService } from '../services/sched
 // One-time upgrades from the first Schedule/Tasks version.
 export async function runMigrations() {
   // Assigned services from before schedule items existed get their items now.
-  const assignments = await CustomerService.find({ status: { $ne: 'cancelled' } });
+  const assignments = await CustomerService.aggregate([
+    { $match: { status: { $ne: 'cancelled' } } },
+    { $project: { customer: 1, service: 1, assignedBy: 1 } },
+    { $lookup: { from: ScheduleItem.collection.name, localField: '_id', foreignField: 'customerService', as: 'items' } },
+    { $match: { 'items.0': { $exists: false } } },
+    { $unset: 'items' },
+  ]);
   for (const cs of assignments) {
     if (await ScheduleItem.exists({ customerService: cs._id })) continue;
     const service = await Service.findById(cs.service);

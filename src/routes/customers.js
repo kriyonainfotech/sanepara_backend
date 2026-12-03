@@ -49,9 +49,15 @@ router.get(
   asyncHandler(async (req, res) => {
     const filter = {};
     const q = req.query.q?.trim();
+    let matchingSales = [];
     if (q) {
       const rx = new RegExp(escapeRegex(q), 'i');
       filter.$or = [{ businessName: rx }, { contactPerson: rx }, { phone: rx }, { 'gsts.gstNumber': rx }, { 'gsts.firmName': rx }];
+      if (hasPermission(req, 'sales', 'view')) {
+        matchingSales = await Sale.find({ title: rx }).select('customer title').lean();
+        const customerIds = [...new Set(matchingSales.map((sale) => String(sale.customer)))];
+        if (customerIds.length) filter.$or.push({ _id: { $in: customerIds } });
+      }
     }
     const isId = (v) => /^[a-f\d]{24}$/i.test(v || '');
     if (isId(req.query.addedBy)) filter.addedBy = req.query.addedBy;
@@ -80,7 +86,19 @@ router.get(
         .limit(limit),
       Customer.countDocuments(filter),
     ]);
-    res.json({ customers, total, page, pages: Math.ceil(total / limit) || 1 });
+    const ledgerMatches = new Map();
+    for (const sale of matchingSales) {
+      const key = String(sale.customer);
+      if (!ledgerMatches.has(key)) ledgerMatches.set(key, new Set());
+      ledgerMatches.get(key).add(sale.title);
+    }
+    res.json({
+      customers: customers.map((customer) => ({
+        ...customer.toObject(),
+        ledgerMatches: [...(ledgerMatches.get(String(customer._id)) || [])],
+      })),
+      total, page, pages: Math.ceil(total / limit) || 1,
+    });
   })
 );
 
@@ -231,13 +249,56 @@ const cleanPhone = (v) => {
   return d;
 };
 
+const GST_IMPORT_FIELDS = ['gstNumber', 'gstFirmName', 'gstOwnerName', 'gstAddress'];
+const CUSTOMER_IMPORT_FIELDS = ['businessName', 'contactPerson', 'phone', 'email', 'address', 'notes', 'referredBy', 'gstFiling'];
+const importText = (value) => String(value ?? '').trim();
+
+function groupCustomerImportRows(rows) {
+  const groups = [];
+  let customer;
+  rows.forEach((raw, i) => {
+    const row = { ...raw, row: Number(raw.row) || i + 2 };
+    const gstOnly = GST_IMPORT_FIELDS.some((key) => importText(row[key])) &&
+      !CUSTOMER_IMPORT_FIELDS.some((key) => importText(row[key]));
+    if (gstOnly && customer && row.row === customer.gstRows.at(-1).row + 1) {
+      customer.gstRows.push(row);
+      return;
+    }
+    const group = { ...row, gstRows: [row], orphanGst: gstOnly };
+    groups.push(group);
+    customer = gstOnly ? undefined : group;
+  });
+  return groups;
+}
+
+function readImportGsts(rows) {
+  const gsts = [];
+  for (const row of rows) {
+    const numbers = importText(row.gstNumber).split(/[;|\n]+/).map(cleanGstNumber).filter(Boolean);
+    const fields = [['firmName', 'GST Firm Names', row.gstFirmName], ['ownerName', 'GST Owner Names', row.gstOwnerName], ['address', 'GST Addresses', row.gstAddress]];
+    const details = fields.map(([key, label, value]) => ({
+      key, label, values: numbers.length > 1 ? importText(value).split(/[;|\n]/).map(importText) : [importText(value)],
+    }));
+    if (!numbers.length && details.some(({ values }) => values.some(Boolean))) {
+      return { error: `Row ${row.row}: Enter a GST number for these GST details` };
+    }
+    const mismatch = details.find(({ values }) => values.some(Boolean) && values.length !== numbers.length);
+    if (mismatch) return { error: `Row ${row.row}: ${mismatch.label} must have one entry per GST number, in the same order` };
+    for (const [i, gstNumber] of numbers.entries()) {
+      if (!GST_RE.test(gstNumber)) return { error: `Row ${row.row}: GST number "${gstNumber}" looks wrong` };
+      gsts.push({ gstNumber, ...Object.fromEntries(details.map(({ key, values }) => [key, values[i] || ''])) });
+    }
+  }
+  return { gsts };
+}
+
 router.post(
   '/import',
   can('customers', 'create'),
   asyncHandler(async (req, res) => {
     const rows = Array.isArray(req.body.rows) ? req.body.rows : [];
     if (!rows.length) throw new HttpError(400, 'The file has no customer rows');
-    if (rows.length > 3000) throw new HttpError(400, 'Import at most 3,000 customers at a time');
+    if (rows.length > 3000) throw new HttpError(400, 'Import at most 3,000 data rows at a time');
     const canStartGst = hasPermission(req, 'gst_filing', 'manage');
 
     const existing = await Customer.find().select('businessName phone gsts.gstNumber').lean();
@@ -253,17 +314,19 @@ router.post(
 
     const results = [];
     const toCreate = [];
-    rows.forEach((r, i) => {
-      const str = (v) => String(v ?? '').trim();
+    groupCustomerImportRows(rows).forEach((r) => {
+      const str = importText;
       const c = {
         businessName: str(r.businessName).replace(/\s+/g, ' '),
         contactPerson: str(r.contactPerson),
         phone: cleanPhone(r.phone),
         email: str(r.email).toLowerCase(),
-        gstNumber: cleanGstNumber(r.gstNumber),
         address: str(r.address),
         notes: str(r.notes),
       };
+      const { gsts = [], error: gstError } = readImportGsts(r.gstRows);
+      const gstNumbers = gsts.map(({ gstNumber }) => gstNumber);
+      const repeatedGst = gstNumbers.find((gstNumber, j) => gstNumbers.indexOf(gstNumber) !== j);
       const ref = str(r.referredBy);
       const partner = ref ? partnersByKey.get(refKey(ref)) : null;
       if (partner) c.referredByPartner = partner._id;
@@ -272,36 +335,40 @@ router.post(
       const returnType = filing && !['no', '-'].includes(filing) ? IMPORT_RETURN_TYPES[filing] : null;
       let status = 'ok';
       let message = '';
-      if (!c.businessName) [status, message] = ['error', 'Business name is missing'];
+      if (r.orphanGst) [status, message] = ['error', 'Put this GST row directly below its customer or another GST row for that customer'];
+      else if (!c.businessName) [status, message] = ['error', 'Business name is missing'];
       else if (!c.phone) [status, message] = ['error', 'Mobile number is missing'];
       else if (!/^\d{10}$/.test(c.phone)) [status, message] = ['error', `Mobile "${str(r.phone)}" is not 10 digits`];
-      else if (c.gstNumber && !GST_RE.test(c.gstNumber)) [status, message] = ['error', `GST number "${c.gstNumber}" looks wrong`];
+      else if (gstError) [status, message] = ['error', gstError];
+      else if (repeatedGst) [status, message] = ['error', `GST number ${repeatedGst} is repeated for this customer`];
       else if (returnType === undefined) [status, message] = ['error', 'GST filing must be Monthly, Quarterly or Composition (or empty)'];
-      else if (c.gstNumber && seenGst.has(c.gstNumber)) [status, message] = ['duplicate', 'GST number already in customers'];
+      else if (gstNumbers.some((gstNumber) => seenGst.has(gstNumber))) [status, message] = ['duplicate', 'A GST number for this customer already exists in customers'];
       else if (seenName.has(nameKey(c.phone, c.businessName))) [status, message] = ['duplicate', 'Same business and mobile already in customers'];
       else {
         seenName.add(nameKey(c.phone, c.businessName));
-        if (c.gstNumber) seenGst.add(c.gstNumber);
-        toCreate.push({ c, returnType });
+        gstNumbers.forEach((gstNumber) => seenGst.add(gstNumber));
+        const registrations = gsts.map((gst) => ({ ...gst, firmName: gst.firmName || c.businessName, address: gst.address || c.address }));
+        toCreate.push({ c, gsts: registrations, returnType });
         message = [
           returnType && (canStartGst ? `GST filing: ${returnType}` : 'GST filing not started (no access)'),
           partner ? `Referred by B2B partner ${partner.name}` : ref && `Referred by ${ref}`,
         ].filter(Boolean).join(' · ');
       }
-      results.push({ row: Number(r.row) || i + 2, businessName: c.businessName, phone: c.phone, gstNumber: c.gstNumber, status, message });
+      results.push({ row: r.row, businessName: c.businessName, phone: c.phone, gstNumbers, gstNumber: gstNumbers.join('; '), status, message });
     });
 
     const counts = { ok: toCreate.length, duplicate: results.filter((r) => r.status === 'duplicate').length, error: results.filter((r) => r.status === 'error').length };
-    if (req.body.dryRun || !toCreate.length) return res.json({ dryRun: true, results, counts });
+    if (req.body.dryRun || !toCreate.length) return res.json({ dryRun: true, supportsGstContinuationRows: true, results, counts });
 
     const docs = await Customer.insertMany(
-      toCreate.map(({ c: { gstNumber, ...c } }) => ({ ...c, gsts: gstNumber ? [{ gstNumber, firmName: c.businessName, address: c.address }] : [], addedBy: req.user._id }))
+      toCreate.map(({ c, gsts }) => ({ ...c, gsts, addedBy: req.user._id }))
     );
     const today = todayKey();
     const filings = canStartGst
       ? docs
-          .map((d, i) => toCreate[i].returnType && { customer: d._id, gstNumber: d.gstNumber || '', firmName: d.gsts[0]?.firmName || '', returnType: toCreate[i].returnType, startedOn: today, addedBy: req.user._id, history: [{ action: 'Started', date: today, note: 'Imported from Excel', by: req.user._id }] })
-          .filter(Boolean)
+          .flatMap((d, i) => toCreate[i].returnType
+            ? d.gsts.map(({ gstNumber, firmName }) => ({ customer: d._id, gstNumber, firmName, returnType: toCreate[i].returnType, startedOn: today, addedBy: req.user._id, history: [{ action: 'Started', date: today, note: 'Imported from Excel', by: req.user._id }] }))
+            : [])
       : [];
     if (filings.length) await GstFiling.insertMany(filings);
     res.status(201).json({

@@ -23,6 +23,7 @@ const router = Router();
 router.use(protect);
 
 const RETURN_TYPES = ['Monthly', 'Quarterly (QRMP)', 'Composition'];
+const GSTIN_RE = /^[0-9]{2}[A-Z]{5}[0-9]{4}[A-Z][1-9A-Z]Z[0-9A-Z]$/;
 const gstBillKey = (filingId, period) => `${filingId}:${period}`;
 const billingSettings = (req, filing) => {
   const { monthlyFilingFee, autoBillMonthly } = req.body;
@@ -67,6 +68,42 @@ router.get(
     const data = filings.map((f) => ({ ...f.toObject(), hasLogin: saved.has(String(f._id)) }));
     const byType = await GstFiling.aggregate([{ $match: { isRunning: true } }, { $group: { _id: '$returnType', count: { $sum: 1 } } }]);
     res.json({ data, stats:{ running, stopped, byType: Object.fromEntries(byType.map((t) => [t._id, t.count])) } });
+  })
+);
+
+router.post(
+  '/import',
+  can('gst_filing', 'manage'),
+  asyncHandler(async (req, res) => {
+    const rows = Array.isArray(req.body.rows) ? req.body.rows : [];
+    if (!rows.length) throw new HttpError(400, 'The file has no GST filing rows');
+    if (rows.length > 3000) throw new HttpError(400, 'Import at most 3,000 rows at a time');
+    const customers = await Customer.find().select('businessName gsts').lean();
+    const existing = new Set((await GstFiling.find().select('customer gstNumber').lean()).map((f) => `${f.customer}|${f.gstNumber}`));
+    const seen = new Set();
+    const results = rows.map((row, index) => {
+      const customerName = String(row.customer || '').trim().replace(/\\s+/g, ' ');
+      const gstNumber = String(row.gstNumber || '').trim().toUpperCase();
+      const firmNameInput = String(row.firmName || '').trim();
+      const returnType = String(row.returnType || 'Monthly').trim();
+      const customer = customers.find((c) => c.businessName.toLowerCase() === customerName.toLowerCase());
+      let status = 'ok';
+      let message = 'Ready to import';
+      if (!customer) [status, message] = ['error', 'Customer name was not found'];
+      else if (!gstNumber || !GSTIN_RE.test(gstNumber)) [status, message] = ['error', 'Enter a valid 15-character GSTIN'];
+      else if (!customer.gsts?.some((g) => g.gstNumber === gstNumber)) [status, message] = ['error', 'This GSTIN is not saved under this customer. Add it in Customers first'];
+      else if (firmNameInput && customer.gsts.find((g) => g.gstNumber === gstNumber)?.firmName && customer.gsts.find((g) => g.gstNumber === gstNumber).firmName.toLowerCase() !== firmNameInput.toLowerCase()) [status, message] = ['error', 'Firm Name does not match the saved GSTIN for this customer'];
+      else if (!RETURN_TYPES.includes(returnType)) [status, message] = ['error', 'Return type must be Monthly, Quarterly (QRMP), or Composition'];
+      else if (existing.has(`${customer._id}|${gstNumber}`) || seen.has(`${customer._id}|${gstNumber}`)) [status, message] = ['duplicate', 'This customer and GSTIN are already in Running GST File'];
+      if (status === 'ok') seen.add(`${customer._id}|${gstNumber}`);
+      return { row: Number(row.row) || index + 2, customer: customerName, gstNumber, firmName: customer?.gsts?.find((g) => g.gstNumber === gstNumber)?.firmName || firmNameInput, returnType, status, message, customerId: customer?._id };
+    });
+    const ready = results.filter((r) => r.status === 'ok');
+    const counts = { ok: ready.length, duplicate: results.filter((r) => r.status === 'duplicate').length, error: results.filter((r) => r.status === 'error').length };
+    if (req.body.dryRun || !ready.length) return res.json({ results, counts });
+    const startedOn = todayKey();
+    await GstFiling.insertMany(ready.map((r) => ({ customer: r.customerId, gstNumber: r.gstNumber, firmName: r.firmName, returnType: r.returnType, startedOn, addedBy: req.user._id, history: [{ action: 'Started', date: startedOn, note: 'Imported from Excel', by: req.user._id }] })));
+    res.status(201).json({ counts, message: `${ready.length} GST filing${ready.length === 1 ? '' : 's'} imported` });
   })
 );
 

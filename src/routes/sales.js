@@ -3,6 +3,9 @@ import mongoose from 'mongoose';
 import { Sale } from '../models/Sale.js';
 import { Invoice } from '../models/Invoice.js';
 import { SalePayment } from '../models/SalePayment.js';
+import { CustomerService } from '../models/CustomerService.js';
+import { ScheduleItem } from '../models/ScheduleItem.js';
+import { Task } from '../models/Task.js';
 import { Customer } from '../models/Customer.js';
 import { Service } from '../models/Service.js';
 import { B2BPartner } from '../models/B2BPartner.js';
@@ -43,8 +46,13 @@ router.get(
   '/',
   can('sales', 'view'),
   asyncHandler(async (req, res) => {
+    if (req.query.gstSales === 'true' && req.user.role !== 'superadmin') {
+      throw new HttpError(403, 'Only Super Admin can access GST Sales');
+    }
     const [from, to] = range(req.query);
     const filter = { saleDate: { $gte: from, $lte: to } };
+    if (req.query.gstSales === 'true') filter.gstBillingKey = { $exists: true, $ne: '' };
+    else filter.$or = [{ gstBillingKey: { $exists: false } }, { gstBillingKey: '' }, { gstBillingKey: null }];
     if (['Pending', 'Partial', 'Cleared', 'Written Off'].includes(req.query.status)) filter.status = req.query.status;
     if (req.query.status === 'open') filter.balance = { $gt: 0 };
     for (const k of ['customer', 'b2bPartner', 'soldBy', 'service']) if (mongoose.isValidObjectId(req.query[k])) filter[k] = req.query[k];
@@ -52,7 +60,9 @@ router.get(
     if (req.query.search?.trim()) {
       const rx = { $regex: escapeRegex(req.query.search.trim()), $options: 'i' };
       const customers = await Customer.find({ $or: [{ businessName: rx }, { phone: rx }] }).distinct('_id');
-      filter.$or = [{ title: rx }, { saleNo: rx }, { firmName: rx }, { gstNumber: rx }, { customer: { $in: customers } }];
+      const searchFilter = [{ title: rx }, { saleNo: rx }, { firmName: rx }, { gstNumber: rx }, { customer: { $in: customers } }];
+      filter.$and = [{ $or: filter.$or }, { $or: searchFilter }];
+      delete filter.$or;
     }
     const sales = await populate(Sale.find(filter).sort({ saleDate: -1, createdAt: -1 }).limit(1000));
     const sum = (k) => Math.round(sales.reduce((a, s) => a + (s[k] || 0), 0) * 100) / 100;
@@ -276,8 +286,27 @@ router.delete(
     const sale = await Sale.findById(req.params.id);
     if (!sale) throw new HttpError(404, 'Sale not found');
     if (await SalePayment.exists({ sale: sale._id })) throw new HttpError(400, 'Remove its payments first');
+    let serviceAssignment = sale.customerService
+      ? await CustomerService.findById(sale.customerService)
+      : null;
+    if (!serviceAssignment && sale.service) {
+      const matches = await CustomerService.find({ customer: sale.customer, service: sale.service, gstNumber: sale.gstNumber || '' }).select('_id').limit(2).lean();
+      if (matches.length === 1) serviceAssignment = matches[0];
+    }
+    if (!serviceAssignment) {
+      const matches = await CustomerService.find({ customer: sale.customer, ...(sale.gstNumber ? { gstNumber: sale.gstNumber } : {}) }).select('_id').limit(2).lean();
+      if (matches.length === 1) serviceAssignment = matches[0];
+    }
+    let removedSchedule = false;
+    if (serviceAssignment && !(await Sale.exists({ _id: { $ne: sale._id }, customerService: serviceAssignment._id }))) {
+      const items = await ScheduleItem.find({ customerService: serviceAssignment._id }).select('_id').lean();
+      await Task.deleteMany({ $or: [{ customerService: serviceAssignment._id }, { scheduleItem: { $in: items.map((item) => item._id) } }] });
+      await ScheduleItem.deleteMany({ customerService: serviceAssignment._id });
+      await CustomerService.findByIdAndDelete(serviceAssignment._id);
+      removedSchedule = true;
+    }
     await sale.deleteOne();
-    res.json({ message: `Sale ${sale.saleNo} deleted` });
+    res.json({ message: `Sale ${sale.saleNo} deleted${removedSchedule ? ' along with its service schedule' : ''}` });
   })
 );
 

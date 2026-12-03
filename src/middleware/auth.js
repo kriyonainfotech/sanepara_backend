@@ -4,6 +4,8 @@ import { RolePermission } from '../models/RolePermission.js';
 import { fullPermissions } from '../config/permissions.js';
 import { asyncHandler, HttpError } from '../utils/asyncHandler.js';
 
+const pendingUsers = new Map();
+
 export const protect = asyncHandler(async (req, _res, next) => {
   const header = req.headers.authorization || '';
   const token = header.startsWith('Bearer ') ? header.slice(7) : null;
@@ -16,7 +18,14 @@ export const protect = asyncHandler(async (req, _res, next) => {
     throw new HttpError(401, 'Session expired, please log in again');
   }
 
-  const user = await User.findById(payload.id);
+  const userId = String(payload.id);
+  let pending = pendingUsers.get(userId);
+  if (!pending) {
+    // Share only the lookup in progress when a page starts several API calls together.
+    pending = User.findById(payload.id).exec().finally(() => pendingUsers.delete(userId));
+    pendingUsers.set(userId, pending);
+  }
+  const user = await pending;
   if (!user || !user.isActive) throw new HttpError(401, 'Account not found or disabled');
   req.user = user;
   req.permissions = await permissionsFor(user);

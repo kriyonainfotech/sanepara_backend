@@ -101,7 +101,7 @@ router.get(
       .populate({
         path: 'linkedTask',
         match: await taskScope(req.user),
-        select: 'assignedTo',
+        select: 'assignedTo status',
         populate: { path: 'assignedTo', select: 'name' },
       })
       .sort({ order: 1, _id: 1 }).lean();
@@ -111,6 +111,7 @@ router.get(
       if (!byAssignment.has(key)) byAssignment.set(key, []);
       byAssignment.get(key).push({
         _id: item._id,
+        taskId: item.linkedTask?._id,
         key: String(item.serviceTask || `${item.order}:${item.content}`),
         title: item.content,
         status: item.status,
