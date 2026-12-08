@@ -10,6 +10,20 @@
 import { Setting } from '../models/Setting.js';
 
 const GRAPH = 'https://graph.facebook.com/v21.0';
+const INSTANTBROADCAST_TEMPLATE_ENDPOINT = 'https://api.instantbroadcast.in/api/v1/send_templet';
+const LEGACY_INSTANTBROADCAST_ENDPOINTS = [
+  'https://api.instantbroadcast.in/api/v1/send-message',
+  'https://api.instantbroadcast.in/api/v2/send_message',
+  'https://api.instantbroadcast.in/api/v2/send_templet',
+];
+
+function messageEndpoint(config) {
+  if (config.provider === 'instantbroadcast' && config.templateName &&
+      LEGACY_INSTANTBROADCAST_ENDPOINTS.includes(config.endpoint)) {
+    return INSTANTBROADCAST_TEMPLATE_ENDPOINT;
+  }
+  return config.endpoint;
+}
 
 export const PROVIDER_PRESETS = {
   instantbroadcast: { endpoint: 'https://api.instantbroadcast.in/api/v1/send-message', authType: 'query', authParam: 'token', wrapKey: 'messageObject' },
@@ -30,7 +44,13 @@ function envConfig() {
 
 export async function getWhatsAppConfig() {
   const doc = await Setting.findById('whatsapp').lean();
-  return doc?.value ? { ...envConfig(), ...doc.value } : envConfig();
+  const config = { ...envConfig(), ...doc?.value };
+  if (config.provider === 'instantbroadcast' && !doc?.value?.templateSelectionSaved &&
+      ['gst_bill_eng_1', 'gst_bill_reminder'].includes(doc?.value?.templateName)) {
+    config.templateName = 'gst_bill_guj_1';
+    config.templateLang = 'gu';
+  }
+  return { ...config, endpoint: messageEndpoint(config) };
 }
 
 const ready = (c) => Boolean(c.enabled && c.endpoint && c.apiKey);
@@ -52,6 +72,10 @@ export async function sendWhatsApp(phone, text, params = [], config) {
   const to = waNumber(phone);
   if (!to) throw new Error('Invalid mobile number');
 
+  const url = new URL(messageEndpoint(c));
+  const headers = { 'Content-Type': 'application/json' };
+  const instantBroadcastTemplate = c.provider === 'instantbroadcast' && c.templateName;
+
   // Outside the 24-hour customer service window WhatsApp only delivers approved templates.
   const message = c.templateName
     ? {
@@ -64,12 +88,21 @@ export async function sendWhatsApp(phone, text, params = [], config) {
         },
       }
     : { to, type: 'text', text: { preview_url: false, body: text } };
-  const body = c.wrapKey ? { [c.wrapKey]: message } : { messaging_product: 'whatsapp', ...message };
-
-  const url = new URL(c.endpoint);
-  const headers = { 'Content-Type': 'application/json' };
-  if (c.authType === 'bearer') headers.Authorization = `Bearer ${c.apiKey}`;
-  else url.searchParams.set(c.authParam || 'token', c.apiKey);
+  let body;
+  if (instantBroadcastTemplate) {
+    url.searchParams.delete('token');
+    body = {
+      sendTo: `+${to}`,
+      templetName: c.templateName,
+      exampleArr: params.map(String),
+      token: c.apiKey,
+      should_disable: false,
+    };
+  } else {
+    body = c.wrapKey ? { [c.wrapKey]: message } : { messaging_product: 'whatsapp', ...message };
+    if (c.authType === 'bearer') headers.Authorization = `Bearer ${c.apiKey}`;
+    else url.searchParams.set(c.authParam || 'token', c.apiKey);
+  }
 
   const res = await fetch(url, { method: 'POST', headers, body: JSON.stringify(body) });
   const json = await res.json().catch(() => ({}));

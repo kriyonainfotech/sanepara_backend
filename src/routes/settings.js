@@ -41,6 +41,38 @@ router.get(
   })
 );
 
+router.get(
+  '/whatsapp/templates',
+  superAdminOnly,
+  asyncHandler(async (_req, res) => {
+    const { provider, apiKey } = await getWhatsAppConfig();
+    if (provider !== 'instantbroadcast' || !apiKey) {
+      throw new HttpError(400, 'Save your InstantBroadcast API key first');
+    }
+    const response = await fetch('https://api.instantbroadcast.in/api/user/get_my_meta_templets', {
+      headers: { Authorization: `Bearer ${apiKey}`, Accept: 'application/json' },
+      redirect: 'error',
+      signal: AbortSignal.timeout(10000),
+    }).catch(() => { throw new HttpError(502, 'Could not reach InstantBroadcast to load templates'); });
+    if ([401, 403].includes(response.status)) {
+      throw new HttpError(502, 'InstantBroadcast rejected the saved key for template listing. Ask InstantBroadcast which API credential supports template listing.');
+    }
+    const payload = await response.json().catch(() => null);
+    if (!response.ok || payload?.success !== true || !Array.isArray(payload.data)) {
+      throw new HttpError(502, 'InstantBroadcast could not return the approved template list');
+    }
+    const templates = payload.data
+      .filter((item) => item?.status?.toUpperCase?.() === 'APPROVED')
+      .filter((item) => typeof item.name === 'string' && typeof item.language === 'string')
+      .map(({ name, language }) => ({ name, language }));
+    if (payload.data.length && !payload.data.some((item) => typeof item?.status === 'string' &&
+        typeof item.name === 'string' && typeof item.language === 'string')) {
+      throw new HttpError(502, 'InstantBroadcast returned an unrecognized template list format');
+    }
+    res.json({ data: templates });
+  })
+);
+
 router.put(
   '/whatsapp',
   superAdminOnly,
@@ -59,6 +91,12 @@ router.put(
       wrapKey: str('wrapKey'),
       templateName: str('templateName'),
       templateLang: str('templateLang') || 'en',
+      templateSelectionSaved: true,
+      templates: Array.isArray(b.templates)
+        ? b.templates.filter((item) => typeof item?.name === 'string' && typeof item?.language === 'string')
+          .map(({ name, language }) => ({ name: name.trim(), language: language.trim() }))
+          .filter(({ name, language }) => /^[a-z0-9_]+$/.test(name) && /^[a-z]{2,3}(?:_[A-Z]{2})?$/.test(language))
+        : current.templates,
     };
     if (value.endpoint && !/^https?:\/\/\S+$/.test(value.endpoint)) throw new HttpError(400, 'Enter a valid endpoint URL (https://...)');
     if (value.enabled && !value.endpoint) throw new HttpError(400, 'Endpoint URL is required');
