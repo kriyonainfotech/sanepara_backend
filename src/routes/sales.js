@@ -13,6 +13,7 @@ import { BankAccount } from '../models/BankAccount.js';
 import { nextNumber } from '../models/Counter.js';
 import { protect, can, hasPermission } from '../middleware/auth.js';
 import { buildSale, commissionOf, computeFees, invoiceGroupFor, recalcSale } from '../services/sales.js';
+import { prepareSaleBatch, saveSaleBatch } from '../services/saleBatch.js';
 import { monthBounds } from '../services/payroll.js';
 import { pickBank } from '../services/banks.js';
 import { asyncHandler, HttpError } from '../utils/asyncHandler.js';
@@ -43,7 +44,7 @@ function range(q) {
 // ---------- list & stats ----------
 
 router.get(
-  '/',
+  ['/', '/export'],
   can('sales', 'view'),
   asyncHandler(async (req, res) => {
     if (req.query.gstSales === 'true' && req.user.role !== 'superadmin') {
@@ -61,10 +62,11 @@ router.get(
       const rx = { $regex: escapeRegex(req.query.search.trim()), $options: 'i' };
       const customers = await Customer.find({ $or: [{ businessName: rx }, { phone: rx }] }).distinct('_id');
       const searchFilter = [{ title: rx }, { saleNo: rx }, { firmName: rx }, { gstNumber: rx }, { customer: { $in: customers } }];
-      filter.$and = [{ $or: filter.$or }, { $or: searchFilter }];
-      delete filter.$or;
+      filter.$and = [{ $or: searchFilter }];
     }
-    const sales = await populate(Sale.find(filter).sort({ saleDate: -1, createdAt: -1 }).limit(1000));
+    const salesQuery = populate(Sale.find(filter).sort({ saleDate: -1, createdAt: -1, _id: -1 }));
+    if (req.path === '/export') return res.json({ from, to, data: await salesQuery.lean() });
+    const sales = await salesQuery.limit(1000);
     const sum = (k) => Math.round(sales.reduce((a, s) => a + (s[k] || 0), 0) * 100) / 100;
     res.json({
       from, to,
@@ -158,77 +160,12 @@ router.get(
 
 // ---------- create / edit / delete ----------
 
-async function createSaleBatch(body, userId) {
-  const { additionalItems } = body;
-  if (!Array.isArray(additionalItems) || additionalItems.length < 1 || additionalItems.length > 99 ||
-      additionalItems.some((item) => !item || typeof item.title !== 'string')) {
-    throw new HttpError(400, 'Enter between 2 and 100 service items');
-  }
-  const shared = { soldBy: String(userId), ...body };
-  const itemData = await Promise.all([
-    buildSale(shared),
-    ...additionalItems.map(({ title, service, customerService, professionalFee, govtFee }) =>
-      buildSale({ ...shared, title, service, customerService: customerService || '', professionalFee, govtFee, referralAmount: 0 })),
-  ]);
-  if (itemData.some((item) => item.gstNumber !== itemData[0].gstNumber)) {
-    throw new HttpError(400, 'Choose services billed to the same GSTIN');
-  }
-  const money = (value) => Math.round(value * 100) / 100;
-  const total = money(itemData.reduce((sum, item) => sum + item.totalAmount, 0));
-  let remaining = money(Number(body.receivedNow) || 0);
-  if (remaining < 0 || remaining > total) throw new HttpError(400, 'Received amount must be between 0 and the total');
-  if (remaining > 0 && itemData[0].saleDate > todayKey()) throw new HttpError(400, 'A future-dated sale cannot have a payment yet');
-  const bank = remaining > 0 ? await pickBank(body.receivedBank) : undefined;
-  const receipt = remaining > 0 ? await nextNumber('receipt', 'R') : undefined;
-  const invoiceBatch = new mongoose.Types.ObjectId();
-  const sales = [];
-  const payments = [];
-  for (const data of itemData) {
-    const amount = Math.min(data.totalAmount, remaining);
-    const govtPart = Math.min(data.govtFee, amount);
-    const balance = money(data.totalAmount - amount);
-    remaining = money(remaining - amount);
-    const sale = new Sale({
-      ...data, invoiceBatch, invoiceGroupKey: invoiceGroupFor(data), saleNo: await nextNumber('sale', 'S'), createdBy: userId,
-      receivedAmount: amount, govtReceived: govtPart, balance, b2bCommission: commissionOf(data),
-      status: balance === 0 ? 'Cleared' : amount > 0 ? 'Partial' : 'Pending',
-    });
-    sales.push(sale);
-    if (amount > 0) payments.push({
-      sale: sale._id, customer: sale.customer, amount, govtPart, professionalPart: money(amount - govtPart),
-      date: sale.saleDate, mode: MODES.includes(body.receivedMode) ? body.receivedMode : 'Cash',
-      bank, receivedBy: userId, receipt,
-    });
-  }
-  await Promise.all(sales.map((sale) => sale.validate()));
-  const write = async (session) => {
-    const options = session ? { session } : {};
-    if (payments.length) await SalePayment.insertMany(payments, options);
-    await Sale.insertMany(sales.map((sale) => sale.toObject()), options);
-  };
-  try {
-    await mongoose.connection.transaction(write);
-  } catch (error) {
-    if (error.code !== 20 || !error.message.includes('Transaction numbers')) throw error;
-    try {
-      await write();
-    } catch (writeError) {
-      const saleIds = sales.map((sale) => sale._id);
-      await Promise.all([
-        Sale.deleteMany({ _id: { $in: saleIds } }),
-        SalePayment.deleteMany({ sale: { $in: saleIds } }),
-      ]);
-      throw writeError;
-    }
-  }
-  return sales;
-}
-
 router.post(
   '/batch',
   can('sales', 'create'),
   asyncHandler(async (req, res) => {
-    const sales = await createSaleBatch(req.body, req.user._id);
+    const prepared = await prepareSaleBatch(req.body, req.user._id);
+    const sales = await saveSaleBatch(prepared, req.user._id);
     res.status(201).json({ message: `${sales.length} services saved for one invoice`, data: sales[0] });
   })
 );

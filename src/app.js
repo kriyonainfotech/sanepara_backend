@@ -9,6 +9,7 @@ import permissionRoutes from './routes/permissions.js';
 import scheduleRoutes from './routes/schedule.js';
 import taskRoutes from './routes/tasks.js';
 import supportQueryRoutes from './routes/supportQueries.js';
+import callLogRoutes from './routes/callLogs.js';
 import checklistTemplateRoutes from './routes/checklistTemplates.js';
 import dailyTaskRuleRoutes from './routes/dailyTaskRules.js';
 import attendanceRoutes from './routes/attendance.js';
@@ -63,6 +64,7 @@ export function createApp() {
   app.use('/api/schedule', scheduleRoutes);
   app.use('/api/tasks', taskRoutes);
   app.use('/api/support-queries', supportQueryRoutes);
+  app.use('/api/call-logs', callLogRoutes);
   app.use('/api/checklist-templates', checklistTemplateRoutes);
   app.use('/api/daily-task-rules', dailyTaskRuleRoutes);
   app.use('/api/attendance', attendanceRoutes);

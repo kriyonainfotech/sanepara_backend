@@ -15,7 +15,7 @@ router.post(
     const { email, password } = req.body;
     if (!email || !password) throw new HttpError(400, 'Email and password are required');
 
-    const user = await User.findOne({ email: email.toLowerCase().trim() }).select('+password');
+    const user = await User.findOne({ email: email.toLowerCase().trim() }).select('+password +permissionOverrides');
     if (!user || !(await user.comparePassword(password)))
       throw new HttpError(401, 'Invalid email or password');
     if (!user.isActive) throw new HttpError(403, 'Your account is disabled');

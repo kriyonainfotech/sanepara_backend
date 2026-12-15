@@ -14,7 +14,7 @@ export const PERMISSION_CATALOG = [
   {
     group: 'Overview',
     modules: [
-      { key: 'dashboard', label: 'Dashboard', description: 'Business summary and team performance', actions: [{ key: 'view', label: 'View' }] },
+      { key: 'dashboard', label: 'Dashboard business summary', description: 'Extra summary cards for customers, services, scheduling and team', actions: [{ key: 'view', label: 'View' }] },
       { key: 'reports', label: 'Reports & Matrix', description: 'Team performance and month-wise service matrix', actions: [{ key: 'view', label: 'View' }] },
     ],
   },
@@ -96,4 +96,12 @@ export function sanitizePermissions(input = {}) {
     if (picked.length) out[m.key] = [...new Set(picked)];
   }
   return out;
+}
+
+// An empty override disables a module. Missing modules inherit from the role.
+export function sanitizePermissionOverrides(input = {}) {
+  const cleaned = sanitizePermissions(input);
+  return Object.fromEntries(ALL_MODULES
+    .filter(({ key }) => Array.isArray(input[key]))
+    .map(({ key }) => [key, cleaned[key] || []]));
 }

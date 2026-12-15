@@ -10,7 +10,7 @@ import { Sale } from '../models/Sale.js';
 import { SalePayment } from '../models/SalePayment.js';
 import { Task } from '../models/Task.js';
 import { CustomerService } from '../models/CustomerService.js';
-import { protect, can, hasPermission, isSuperAdmin, superAdminOnly } from '../middleware/auth.js';
+import { protect, can, hasPermission, isSuperAdmin, permissionsFor, superAdminOnly } from '../middleware/auth.js';
 import { asyncHandler, HttpError } from '../utils/asyncHandler.js';
 
 const router = Router();
@@ -156,6 +156,14 @@ function guardRole(req, targetRole) {
     throw new HttpError(403, 'Only Super Admin can manage Admin and Super Admin accounts');
 }
 
+async function guardMemberPermissions(req, target) {
+  if (isSuperAdmin(req.user)) return;
+  const permissions = await permissionsFor(target);
+  if (Object.entries(permissions).some(([module, actions]) => actions.some((action) => !hasPermission(req, module, action)))) {
+    throw new HttpError(403, 'Only a member with matching access can manage this account');
+  }
+}
+
 // Everyone can list members (needed for pickers like Schedule); full details
 // such as salary only for those with Team Members → View.
 router.get(
@@ -177,6 +185,7 @@ router.post(
   can('team', 'create'),
   asyncHandler(async (req, res) => {
     guardRole(req, req.body.role || 'team');
+    await guardMemberPermissions(req, { role: req.body.role || 'team' });
     if (!req.body.password || req.body.password.length < 6)
       throw new HttpError(400, 'Password must be at least 6 characters');
     if (await User.exists({ email: req.body.email?.toLowerCase().trim() }))
@@ -192,16 +201,18 @@ router.put(
   '/:id',
   can('team', 'edit'),
   asyncHandler(async (req, res) => {
-    const user = await User.findOne({ _id: req.params.id, deletedAt: null });
+    const user = await User.findOne({ _id: req.params.id, deletedAt: null }).select('+permissionOverrides');
     if (!user) throw new HttpError(404, 'User not found');
     guardRole(req, user.role);
     guardRole(req, req.body.role);
+    await guardMemberPermissions(req, user);
     if (user._id.equals(req.user._id) && req.body.isActive === false)
       throw new HttpError(400, 'You cannot disable your own account');
     if (user._id.equals(req.user._id) && req.body.role && req.body.role !== user.role)
       throw new HttpError(400, 'You cannot change your own role');
 
     Object.assign(user, pick(req.body));
+    if (user.isModified('role')) user.permissionOverrides = undefined;
     checkShift(user);
     if (req.body.password) {
       if (req.body.password.length < 6) throw new HttpError(400, 'Password must be at least 6 characters');
@@ -219,9 +230,10 @@ router.delete(
   '/:id',
   can('team', 'delete'),
   asyncHandler(async (req, res) => {
-    const user = await User.findOne({ _id: req.params.id, deletedAt: null });
+    const user = await User.findOne({ _id: req.params.id, deletedAt: null }).select('+permissionOverrides');
     if (!user) throw new HttpError(404, 'User not found');
     guardRole(req, user.role);
+    await guardMemberPermissions(req, user);
     if (user._id.equals(req.user._id)) throw new HttpError(400, 'You cannot delete your own account');
     user.isActive = false;
     user.deletedAt = new Date();

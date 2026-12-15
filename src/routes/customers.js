@@ -12,9 +12,14 @@ import { Sale } from '../models/Sale.js';
 import { SalePayment } from '../models/SalePayment.js';
 import { User } from '../models/User.js';
 import { Referral } from '../models/Referral.js';
+/*
+import { Invoice } from '../models/Invoice.js';
+import { BillReminder } from '../models/BillReminder.js';
+import { ComplianceItem } from '../models/ComplianceItem.js';
+import { DailyTaskRule } from '../models/DailyTaskRule.js';
+*/
 import { B2BPartner } from '../models/B2BPartner.js';
-import { nextNumber } from '../models/Counter.js';
-import { buildSale, invoiceGroupFor, recalcSale } from '../services/sales.js';
+import { prepareSaleBatch, saveSaleBatch } from '../services/saleBatch.js';
 import { creditIncentive } from '../services/incentive.js';
 import { hasPermission } from '../middleware/auth.js';
 import { protect, can } from '../middleware/auth.js';
@@ -44,7 +49,7 @@ async function checkGstsFree(gsts, customerId) {
 const escapeRegex = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
 router.get(
-  '/',
+  ['/', '/export'],
   can('customers', 'view'),
   asyncHandler(async (req, res) => {
     const filter = {};
@@ -74,16 +79,25 @@ router.get(
     else if (gst === 'none') filter['gsts.0'] = { $exists: false };
     else if (gst === 'multiple') filter['gsts.1'] = { $exists: true };
     if (idSets.length) filter._id = { $in: idSets.reduce((a, b) => a.filter((id) => b.some((x) => x.equals(id)))) };
+    /*
+    if (req.query.idsOnly === 'true') {
+      return res.json({ ids: await Customer.distinct('_id', filter) });
+    }
+    */
+    const customersQuery = Customer.find(filter)
+      .populate('addedBy', 'name')
+      .populate('referredByPartner', 'name firmName')
+      .sort({ createdAt: -1, _id: -1 });
+    if (req.path === '/export') {
+      const customers = await customersQuery.select('businessName contactPerson phone email address gsts gstNumber referredBy referredByPartner addedBy createdAt').lean();
+      return res.json({ customers });
+    }
+
     const page = Math.max(1, parseInt(req.query.page) || 1);
     const limit = Math.min(100, parseInt(req.query.limit) || 20);
 
     const [customers, total] = await Promise.all([
-      Customer.find(filter)
-        .populate('addedBy', 'name')
-        .populate('referredByPartner', 'name firmName')
-        .sort({ createdAt: -1 })
-        .skip((page - 1) * limit)
-        .limit(limit),
+      customersQuery.skip((page - 1) * limit).limit(limit),
       Customer.countDocuments(filter),
     ]);
     const ledgerMatches = new Map();
@@ -410,6 +424,56 @@ router.put(
   })
 );
 
+/*
+router.post(
+  '/bulk-delete',
+  can('customers', 'delete'),
+  asyncHandler(async (req, res) => {
+    const { ids, mode } = req.body || {};
+    if (!Array.isArray(ids) || !ids.length || ids.some((id) => typeof id !== 'string' || !/^[a-f\d]{24}$/i.test(id))) {
+      throw new HttpError(400, 'Select valid customers to delete');
+    }
+    if (mode !== 'customer' && mode !== 'all') throw new HttpError(400, 'Choose a deletion mode');
+    const customerIds = [...new Set(ids.map((id) => id.toLowerCase()))].map((id) => new mongoose.Types.ObjectId(id));
+    const selected = { $in: customerIds };
+    const customerFilter = { _id: selected };
+    const linked = { customer: selected };
+    if (mode === 'customer') {
+      const { deletedCount } = await Customer.deleteMany(customerFilter);
+      return res.json({ deletedCount });
+    }
+
+    const deletedCount = await mongoose.connection.transaction(async (session) => {
+      const options = { session };
+      const sales = { $in: await Sale.distinct('_id', linked, options) };
+      const services = { $in: await CustomerService.distinct('_id', linked, options) };
+      const scheduleFilter = { $or: [linked, { customerService: services }] };
+      const scheduleItems = { $in: await ScheduleItem.distinct('_id', scheduleFilter, options) };
+      if (!hasPermission(req, 'sales', 'delete') &&
+        (sales.$in.length || await SalePayment.exists(linked).session(session))) {
+        throw new HttpError(403, 'Sales delete permission is required to remove customers with sales or payments');
+      }
+      await Invoice.deleteMany({ $or: [{ sale: sales }, { groupedSales: sales }] }, options);
+      await SalePayment.deleteMany({ $or: [linked, { sale: sales }] }, options);
+      await Referral.deleteMany({ $or: [linked, { sale: sales }] }, options);
+      await Sale.deleteMany(linked, options);
+      await Task.deleteMany({ $or: [{ client: selected }, { customerService: services }, { scheduleItem: scheduleItems }] }, options);
+      await ScheduleItem.deleteMany(scheduleFilter, options);
+      await CustomerService.deleteMany(linked, options);
+      await GstFiling.deleteMany(linked, options);
+      await BillReminder.deleteMany(linked, options);
+      await ComplianceItem.deleteMany(linked, options);
+      await DailyTaskRule.deleteMany({ clients: selected, $nor: [{ clients: { $elemMatch: { $nin: customerIds } } }] }, options);
+      await DailyTaskRule.updateMany({ clients: selected }, { $pull: { clients: selected } }, options);
+      await DeletedCustomer.deleteMany(customerFilter, options);
+      const result = await Customer.deleteMany(customerFilter, options);
+      return result.deletedCount;
+    });
+    res.json({ deletedCount });
+  })
+);
+*/
+
 router.delete(
   '/:id',
   can('customers', 'delete'),
@@ -476,25 +540,20 @@ router.post(
 
     // Optional sale created with the assignment: fees, sold by, B2B partner, referral person, incentive.
     const s = req.body.sale;
-    let saleData = null;
+    let preparedSales = null;
     let incentive = null;
     if (s) {
       if (!hasPermission(req, 'sales', 'create')) throw new HttpError(403, 'You do not have access to create sales');
-      saleData = await buildSale({
+      preparedSales = await prepareSaleBatch({
+        ...s,
         customer: customer._id,
+        customerService: '',
         service: service._id,
         gstNumber: firm.gstNumber,
         title: s.title || service.name,
-        professionalFee: s.professionalFee,
-        govtFee: s.govtFee,
-        saleDate: s.saleDate,
         soldBy: s.soldBy ?? String(req.user._id),
         b2bPartner: s.b2bPartner || '',
-        b2bPercent: s.b2bPercent,
-        referredBy: s.referredBy,
-        referralAmount: s.referralAmount,
-        notes: s.notes,
-      });
+      }, req.user._id, { allowSingle: true });
       if (s.incentiveMember) {
         if (!hasPermission(req, 'incentives', 'manage')) throw new HttpError(403, 'You do not have access to give incentives');
         if (!(mongoose.isValidObjectId(s.incentiveMember) && (await User.exists({ _id: s.incentiveMember })))) throw new HttpError(400, 'Select a valid member for the incentive');
@@ -512,11 +571,21 @@ router.post(
       firmName: firm.firmName,
     });
     let scheduledCount = 0;
+    let sales = [];
     try {
       await createItemsForAssignment(assignment, service, req.user._id);
       if (schedule) {
         scheduledCount = (await scheduleServiceTasks(assignment, service.name, schedule, req.user._id)).length;
         assignment.status = 'in_progress';
+      }
+      await assignment.populate('service', 'name tasks');
+      if (preparedSales) {
+        sales = await saveSaleBatch(preparedSales, req.user._id, {
+          customerService: assignment._id,
+          afterSave: incentive ? (sale, session) => creditIncentive({
+            customer: customer._id, service: service._id, member: incentive.member, sale, amount: incentive.amount, by: req.user._id, session,
+          }) : undefined,
+        });
       }
     } catch (error) {
       await Promise.all([
@@ -526,15 +595,7 @@ router.post(
       await assignment.deleteOne();
       throw error;
     }
-    await assignment.populate('service', 'name tasks');
-
-    let sale = null;
-    if (saleData) {
-      sale = new Sale({ ...saleData, invoiceGroupKey: invoiceGroupFor(saleData), customerService: assignment._id, saleNo: await nextNumber('sale', 'S'), createdBy: req.user._id });
-      await recalcSale(sale);
-      if (incentive) await creditIncentive({ customer: customer._id, service: service._id, member: incentive.member, sale, amount: incentive.amount, by: req.user._id });
-    }
-    res.status(201).json({ assignment, sale, scheduledCount });
+    res.status(201).json({ assignment, sale: sales[0] ?? null, saleCount: sales.length, scheduledCount });
   })
 );
 

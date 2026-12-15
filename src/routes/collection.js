@@ -7,7 +7,7 @@ import { protect, can } from '../middleware/auth.js';
 import { eachDay, monthBounds } from '../services/payroll.js';
 import { splitNet } from '../services/collection.js';
 import { asyncHandler, HttpError } from '../utils/asyncHandler.js';
-import { todayKey } from '../utils/dates.js';
+import { isDayKey, todayKey } from '../utils/dates.js';
 
 const router = Router();
 router.use(protect);
@@ -99,6 +99,23 @@ router.get(
   })
 );
 
+const collectionPayments = (date) => SalePayment.find({ date })
+  .select('date amount discount govtPart professionalPart mode reference note receipt customer sale receivedBy bank createdAt')
+  .populate('customer', 'businessName contactPerson phone')
+  .populate({ path: 'sale', select: 'saleNo title firmName ownerName gstNumber service b2bPartner referredBy', populate: [{ path: 'service', select: 'name' }, { path: 'b2bPartner', select: 'name firmName' }] })
+  .populate('receivedBy', 'name')
+  .populate('bank', 'name')
+  .sort({ date: 1, createdAt: 1, _id: 1 })
+  .lean();
+
+router.get('/export', can('collection', 'view'), asyncHandler(async (req, res) => {
+  const { month, date } = req.query;
+  if (typeof month !== 'string' || !/^\d{4}-(0[1-9]|1[0-2])$/.test(month)) throw new HttpError(400, 'Pick a month');
+  const [from, to] = monthBounds(month);
+  if (date !== undefined && (!isDayKey(date) || date < from || date > to)) throw new HttpError(400, 'Pick a date in the selected month');
+  res.json({ data: await collectionPayments(date || { $gte: from, $lte: to }) });
+}));
+
 // Where one day's collection came from: every payment received that day, with the customer,
 // the firm / bill it was for and the govt / professional split. ?date=YYYY-MM-DD
 router.get(
@@ -107,14 +124,7 @@ router.get(
   asyncHandler(async (req, res) => {
     const date = String(req.query.date || '');
     if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) throw new HttpError(400, 'Pick a date');
-    const payments = await SalePayment.find({ date })
-      .select('amount discount govtPart professionalPart mode reference note receipt customer sale receivedBy bank createdAt')
-      .populate('customer', 'businessName contactPerson phone')
-      .populate({ path: 'sale', select: 'saleNo title firmName ownerName gstNumber service b2bPartner referredBy', populate: [{ path: 'service', select: 'name' }, { path: 'b2bPartner', select: 'name firmName' }] })
-      .populate('receivedBy', 'name')
-      .populate('bank', 'name')
-      .sort({ createdAt: 1 })
-      .lean();
+    const payments = await collectionPayments(date);
     const sum = (k) => r2(payments.reduce((a, p) => a + (p[k] || 0), 0));
     const byMode = {};
     for (const p of payments) if (p.amount) byMode[p.mode] = r2((byMode[p.mode] || 0) + p.amount);

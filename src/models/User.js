@@ -12,6 +12,7 @@ const userSchema = new mongoose.Schema(
     phone: { type: String, trim: true, match: [/^\d{10}$/, 'Mobile number must be exactly 10 digits'] },
     password: { type: String, required: true, select: false },
     role: { type: String, enum: ROLES, default: 'team' },
+    permissionOverrides: { type: mongoose.Schema.Types.Mixed, select: false },
     designation: { type: String, trim: true },
     monthlySalary: { type: Number, default: 0, min: 0 },
     // Shift & attendance rules
@@ -26,7 +27,12 @@ const userSchema = new mongoose.Schema(
     // salary records keep their name; they are hidden everywhere and cannot log in.
     deletedAt: { type: Date },
   },
-  { timestamps: true }
+  {
+    timestamps: true,
+    toJSON: {
+      transform(_doc, result) { delete result.permissionOverrides; },
+    },
+  }
 );
 
 userSchema.pre('save', async function () {

@@ -1,7 +1,7 @@
 import jwt from 'jsonwebtoken';
 import { User } from '../models/User.js';
 import { RolePermission } from '../models/RolePermission.js';
-import { fullPermissions } from '../config/permissions.js';
+import { fullPermissions, sanitizePermissionOverrides } from '../config/permissions.js';
 import { asyncHandler, HttpError } from '../utils/asyncHandler.js';
 
 const pendingUsers = new Map();
@@ -22,7 +22,7 @@ export const protect = asyncHandler(async (req, _res, next) => {
   let pending = pendingUsers.get(userId);
   if (!pending) {
     // Share only the lookup in progress when a page starts several API calls together.
-    pending = User.findById(payload.id).exec().finally(() => pendingUsers.delete(userId));
+    pending = User.findById(payload.id).select('+permissionOverrides').exec().finally(() => pendingUsers.delete(userId));
     pendingUsers.set(userId, pending);
   }
   const user = await pending;
@@ -34,8 +34,11 @@ export const protect = asyncHandler(async (req, _res, next) => {
 
 export const isSuperAdmin = (user) => user.role === 'superadmin';
 
-export const permissionsFor = (user) =>
-  isSuperAdmin(user) ? fullPermissions() : RolePermission.forRole(user.role);
+export async function permissionsFor(user) {
+  if (isSuperAdmin(user)) return fullPermissions();
+  const rolePermissions = await RolePermission.forRole(user.role);
+  return { ...rolePermissions, ...sanitizePermissionOverrides(user.permissionOverrides) };
+}
 
 export const hasPermission = (req, module, action) =>
   isSuperAdmin(req.user) || Boolean(req.permissions?.[module]?.includes(action));
