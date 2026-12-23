@@ -22,7 +22,7 @@ export const commissionOf = (sale) => money((sale.professionalFee * (sale.b2bPar
 
 // Re-split every payment (govt fee first) and refresh the sale's totals/status.
 export async function recalcSale(saleOrId) {
-  const sale = typeof saleOrId === 'object' ? saleOrId : await Sale.findById(saleOrId);
+  const sale = saleOrId instanceof Sale ? saleOrId : await Sale.findById(saleOrId);
   if (!sale) return null;
   const payments = await SalePayment.find({ sale: sale._id }).sort({ date: 1, createdAt: 1 });
 
@@ -89,8 +89,10 @@ export async function buildSale(body, existing) {
 
   const fees = computeFees(body.professionalFee ?? existing?.professionalFee, body.govtFee ?? existing?.govtFee);
   if (fees.totalAmount <= 0) throw new HttpError(400, 'Enter the professional fee and/or government fee');
-  if (existing && fees.totalAmount < existing.receivedAmount + existing.discountAmount)
-    throw new HttpError(400, `Total cannot be less than what is already received (₹${existing.receivedAmount + existing.discountAmount})`);
+  if (existing) {
+    const settled = money(existing.receivedAmount + existing.discountAmount);
+    if (fees.totalAmount < settled) throw new HttpError(400, `Total cannot be less than what is already received or discounted (₹${settled})`);
+  }
   Object.assign(data, fees);
 
   const saleDate = body.saleDate ?? existing?.saleDate ?? todayKey();

@@ -12,7 +12,7 @@ import { B2BPartner } from '../models/B2BPartner.js';
 import { BankAccount } from '../models/BankAccount.js';
 import { nextNumber } from '../models/Counter.js';
 import { protect, can, hasPermission } from '../middleware/auth.js';
-import { buildSale, commissionOf, computeFees, invoiceGroupFor, recalcSale } from '../services/sales.js';
+import { buildSale, computeFees, invoiceGroupFor, recalcSale } from '../services/sales.js';
 import { prepareSaleBatch, saveSaleBatch } from '../services/saleBatch.js';
 import { monthBounds } from '../services/payroll.js';
 import { pickBank } from '../services/banks.js';
@@ -52,11 +52,13 @@ router.get(
     }
     const [from, to] = range(req.query);
     const filter = { saleDate: { $gte: from, $lte: to } };
-    if (req.query.gstSales === 'true') filter.gstBillingKey = { $exists: true, $ne: '' };
+    if (req.query.gstSales === 'true') filter.gstBillingKey = { $exists: true, $nin: ['', null] };
     else filter.$or = [{ gstBillingKey: { $exists: false } }, { gstBillingKey: '' }, { gstBillingKey: null }];
     if (['Pending', 'Partial', 'Cleared', 'Written Off'].includes(req.query.status)) filter.status = req.query.status;
     if (req.query.status === 'open') filter.balance = { $gt: 0 };
-    for (const k of ['customer', 'b2bPartner', 'soldBy', 'service']) if (mongoose.isValidObjectId(req.query[k])) filter[k] = req.query[k];
+    for (const k of ['customer', 'b2bPartner', 'soldBy', 'service']) {
+      if (mongoose.isObjectIdOrHexString(req.query[k])) filter[k] = new mongoose.Types.ObjectId(req.query[k]);
+    }
     if (req.query.channel === 'b2c') filter.b2bPartner = null;
     if (req.query.search?.trim()) {
       const rx = { $regex: escapeRegex(req.query.search.trim()), $options: 'i' };
@@ -66,22 +68,23 @@ router.get(
     }
     const salesQuery = populate(Sale.find(filter).sort({ saleDate: -1, createdAt: -1, _id: -1 }));
     if (req.path === '/export') return res.json({ from, to, data: await salesQuery.lean() });
-    const sales = await salesQuery.limit(1000);
-    const sum = (k) => Math.round(sales.reduce((a, s) => a + (s[k] || 0), 0) * 100) / 100;
-    res.json({
-      from, to,
-      data: sales,
-      stats: {
-        count: sales.length,
-        total: sum('totalAmount'),
-        professional: sum('professionalFee'),
-        govt: sum('govtFee'),
-        received: sum('receivedAmount'),
-        discount: sum('discountAmount'),
-        balance: sum('balance'),
-        commission: sum('b2bCommission'),
-      },
-    });
+    const fields = {
+      total: '$totalAmount',
+      professional: '$professionalFee',
+      govt: '$govtFee',
+      received: '$receivedAmount',
+      discount: '$discountAmount',
+      balance: '$balance',
+      commission: '$b2bCommission',
+    };
+    const sums = Object.fromEntries(Object.entries(fields).map(([key, field]) => [key, { $sum: field }]));
+    const [sales, [totals]] = await Promise.all([
+      salesQuery.limit(1000),
+      Sale.aggregate([{ $match: filter }, { $group: { _id: null, count: { $sum: 1 }, ...sums } }]),
+    ]);
+    const stats = { count: totals?.count || 0 };
+    for (const key of Object.keys(fields)) stats[key] = Math.round((totals?.[key] || 0) * 100) / 100;
+    res.json({ from, to, data: sales, stats });
   })
 );
 
@@ -174,24 +177,61 @@ router.post(
   '/',
   can('sales', 'create'),
   asyncHandler(async (req, res) => {
-    const data = await buildSale({ soldBy: String(req.user._id), ...req.body });
-    // Optional payment taken at the time of the sale — validated before anything is saved.
-    const upfront = Math.round((Number(req.body.receivedNow) || 0) * 100) / 100;
-    if (upfront < 0 || upfront > data.totalAmount) throw new HttpError(400, 'Received amount must be between 0 and the total');
-    if (upfront > 0 && data.saleDate > todayKey()) throw new HttpError(400, 'A future-dated sale cannot have a payment yet');
-
-    const sale = new Sale({ ...data, invoiceGroupKey: invoiceGroupFor(data), saleNo: await nextNumber('sale', 'S'), createdBy: req.user._id });
-    await recalcSale(sale);
-    if (upfront > 0) {
-      await SalePayment.create({
-        sale: sale._id, customer: sale.customer, amount: upfront, date: sale.saleDate,
-        mode: MODES.includes(req.body.receivedMode) ? req.body.receivedMode : 'Cash', bank: await pickBank(req.body.receivedBank), receivedBy: req.user._id,
-      });
-      await recalcSale(sale);
-    }
+    const prepared = await prepareSaleBatch({ ...req.body, additionalItems: [] }, req.user._id, { allowSingle: true });
+    const [sale] = await saveSaleBatch(prepared, req.user._id);
     res.status(201).json({ message: `Sale ${sale.saleNo} created`, data: await populate(Sale.findById(sale._id)) });
   })
 );
+
+async function moveSaleInvoiceDate(sale, newKey, newDate) {
+  const autoInvoice = await Invoice.findOne({ groupedSales: sale._id, invoiceGroupKey: { $exists: true } });
+  if (!autoInvoice) {
+    await Invoice.updateOne(
+      { sale: sale._id, invoiceGroupKey: { $exists: false }, groupedSales: { $exists: false } },
+      { $set: { invoiceDate: newDate } }
+    );
+    return;
+  }
+  const remaining = (autoInvoice.groupedSales || []).filter((id) => !id.equals(sale._id));
+  const mergeIntoTarget = async (targetDoc) => {
+    const target = targetDoc || (await Invoice.findOne({ invoiceGroupKey: newKey, _id: { $ne: autoInvoice._id } }));
+    if (target) await Invoice.updateOne({ _id: target._id }, { $addToSet: { groupedSales: sale._id } });
+  };
+  if (remaining.length === 0) {
+    const target = await Invoice.findOne({ invoiceGroupKey: newKey, _id: { $ne: autoInvoice._id } });
+    if (!target) {
+      try {
+        await Invoice.updateOne(
+          { _id: autoInvoice._id },
+          { $set: { invoiceGroupKey: newKey, invoiceDate: newDate } }
+        );
+        return;
+      } catch (error) {
+        if (error.code !== 11000) throw error;
+      }
+    }
+    await Invoice.deleteOne({ _id: autoInvoice._id });
+    await mergeIntoTarget(target);
+    return;
+  }
+  if (autoInvoice.sale.equals(sale._id)) {
+    const taken = new Set(
+      (await Invoice.distinct('sale', { _id: { $ne: autoInvoice._id }, sale: { $in: remaining } })).map(String)
+    );
+    let nextPrimary = remaining.find((id) => !taken.has(String(id)));
+    if (!nextPrimary) {
+      nextPrimary = remaining[0];
+      await Invoice.deleteOne({ _id: { $ne: autoInvoice._id }, sale: nextPrimary, groupedSales: { $exists: false } });
+    }
+    await Invoice.updateOne(
+      { _id: autoInvoice._id },
+      { $set: { sale: nextPrimary, groupedSales: remaining } }
+    );
+  } else {
+    await Invoice.updateOne({ _id: autoInvoice._id }, { $pull: { groupedSales: sale._id } });
+  }
+  await mergeIntoTarget();
+}
 
 router.put(
   '/:id',
@@ -203,15 +243,21 @@ router.put(
       throw new HttpError(400, 'Customer cannot change once payments are recorded');
     const changes = await buildSale(req.body, sale);
     const billingChanged = String(changes.customer) !== String(sale.customer) || (changes.gstNumber || '') !== (sale.gstNumber || '');
-    if ((billingChanged || changes.saleDate !== sale.saleDate) &&
-        (sale.invoiceGroupKey || await Invoice.exists({ groupedSales: sale._id, invoiceGroupKey: { $exists: true } }))) {
-      throw new HttpError(400, 'Customer, GSTIN and sale date must stay the same on an automatically grouped invoice');
+    const dateChanged = changes.saleDate !== sale.saleDate;
+    const isAutoGrouped = Boolean(
+      sale.invoiceGroupKey || (await Invoice.exists({ groupedSales: sale._id, invoiceGroupKey: { $exists: true } }))
+    );
+    if (billingChanged && isAutoGrouped) {
+      throw new HttpError(400, 'Customer and GSTIN must stay the same on an automatically grouped invoice');
     }
     if (billingChanged && (sale.invoiceBatch || await Invoice.exists({ groupedSales: sale._id }))) {
       throw new HttpError(400, 'Customer and GSTIN must stay the same on a combined invoice');
     }
+    const newGroupKey = dateChanged && isAutoGrouped ? invoiceGroupFor(changes) : undefined;
+    if (newGroupKey) changes.invoiceGroupKey = newGroupKey;
     Object.assign(sale, changes);
     await recalcSale(sale);
+    if (newGroupKey) await moveSaleInvoiceDate(sale, newGroupKey, changes.saleDate);
     res.json({ message: 'Sale updated', data: await populate(Sale.findById(sale._id)) });
   })
 );
