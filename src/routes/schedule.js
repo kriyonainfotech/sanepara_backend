@@ -100,7 +100,7 @@ router.get(
       .select('customerService serviceTask content status order date linkedTask')
       .populate({
         path: 'linkedTask',
-        match: await taskScope(req.user),
+        match: await taskScope(req.user, req.permissions),
         select: 'assignedTo status',
         populate: { path: 'assignedTo', select: 'name' },
       })
@@ -131,7 +131,7 @@ router.get(
   '/customer/:id',
   can('schedule', 'view'),
   asyncHandler(async (req, res) => {
-    const scope = await taskScope(req.user);
+    const scope = await taskScope(req.user, req.permissions);
     const [services, items] = await Promise.all([
       CustomerService.find({ customer: req.params.id, status: { $ne: 'cancelled' } }).populate('service', 'name').sort({ createdAt: -1 }).lean(),
       ScheduleItem.find({ customer: req.params.id, status: { $ne: 'Cancelled' } })
@@ -173,7 +173,7 @@ router.post(
   asyncHandler(async (req, res) => {
     const cs = await CustomerService.findById(req.params.id).populate('service', 'name');
     if (!cs) throw new HttpError(404, 'Service not found');
-    const schedule = await validateSchedule(req.body, req.user);
+    const schedule = await validateSchedule(req.body, req.user, req.permissions);
     const tasks = await scheduleServiceTasks(cs, cs.service?.name, schedule, req.user._id);
     res.status(201).json({ message: `${tasks.length} tasks scheduled`, count: tasks.length });
   })
@@ -186,8 +186,8 @@ router.put(
   asyncHandler(async (req, res) => {
     const cs = await CustomerService.findById(req.params.id);
     if (!cs) throw new HttpError(404, 'Service not found');
-    const { assignedTo, dueDate, taskTime } = await validateSchedule(req.body, req.user);
-    const tasks = await Task.find({ customerService: cs._id, ...await taskScope(req.user) });
+    const { assignedTo, dueDate, taskTime } = await validateSchedule(req.body, req.user, req.permissions);
+    const tasks = await Task.find({ customerService: cs._id, ...await taskScope(req.user, req.permissions) });
     const open = tasks.filter((t) => !isDoneStatus(t.status));
     if (!open.length) throw new HttpError(400, 'No open tasks to reschedule');
     for (const t of open) {
@@ -206,7 +206,7 @@ router.delete(
   asyncHandler(async (req, res) => {
     const cs = await CustomerService.findById(req.params.id);
     if (!cs) throw new HttpError(404, 'Service not found');
-    const open = (await Task.find({ customerService: cs._id, ...await taskScope(req.user) })).filter((t) => !isDoneStatus(t.status));
+    const open = (await Task.find({ customerService: cs._id, ...await taskScope(req.user, req.permissions) })).filter((t) => !isDoneStatus(t.status));
     if (!open.length) throw new HttpError(400, 'No open tasks to unschedule');
     await Task.deleteMany({ _id: { $in: open.map((t) => t._id) } });
     for (const t of open) await revertItemForTask(t);
@@ -222,7 +222,7 @@ router.put(
     const item = await ScheduleItem.findById(req.params.id);
     if (!item) throw new HttpError(404, 'Item not found');
     if (item.status === 'Completed') throw new HttpError(400, 'You cannot edit a completed item');
-    if (item.linkedTask && !(await Task.exists({ _id: item.linkedTask, ...await taskScope(req.user) })))
+    if (item.linkedTask && !(await Task.exists({ _id: item.linkedTask, ...await taskScope(req.user, req.permissions) })))
       throw new HttpError(403, 'You do not have access to the linked task');
     const content = req.body.content?.trim();
     if (!content) throw new HttpError(400, 'Title is required');
@@ -240,7 +240,7 @@ router.delete(
     const item = await ScheduleItem.findById(req.params.id);
     if (!item) throw new HttpError(404, 'Item not found');
     if (item.status === 'Completed') throw new HttpError(400, 'You cannot delete a completed item');
-    if (item.linkedTask && !(await Task.exists({ _id: item.linkedTask, ...await taskScope(req.user) })))
+    if (item.linkedTask && !(await Task.exists({ _id: item.linkedTask, ...await taskScope(req.user, req.permissions) })))
       throw new HttpError(403, 'You do not have access to the linked task');
     if (item.linkedTask) await Task.findByIdAndDelete(item.linkedTask);
     await item.deleteOne();

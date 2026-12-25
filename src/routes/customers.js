@@ -535,7 +535,7 @@ router.post(
       if (!hasPermission(req, 'schedule', 'manage') && String(options.assignedTo) !== String(req.user._id)) {
         throw new HttpError(403, 'You can only schedule this service for yourself');
       }
-      schedule = await validateSchedule(options, req.user);
+      schedule = await validateSchedule(options, req.user, req.permissions);
     }
 
     // Optional sale created with the assignment: fees, sold by, B2B partner, referral person, incentive.
